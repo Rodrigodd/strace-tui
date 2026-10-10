@@ -3195,4 +3195,62 @@ mod tests {
             "the saved position is consumed; a later Right does not jump back"
         );
     }
+
+    #[test]
+    fn syscalls_nested_collapses_restore_in_lifo_order() {
+        let trace = &[
+            "1 openat(AT_FDCWD, \"/x\", O_RDONLY) = 3",
+            " > /bin/app(main+0x10) [0x1234]",
+            " > /bin/app(start+0x4) [0x1000]",
+        ];
+        let mut app = app(trace);
+        with_full_list_area(&mut app);
+
+        // Expand the syscall, then its backtrace.
+        app.syscall_tab.list.selected = 0;
+        key(&mut app, KeyCode::Enter); // expand syscall
+        let bt_header = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::BacktraceHeader { .. }))
+            .expect("backtrace header");
+        app.syscall_tab.list.selected = bt_header;
+        key(&mut app, KeyCode::Right); // expand backtrace
+
+        // Sit on a backtrace child row (the INNER fold's content).
+        let bt_child = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| {
+                matches!(
+                    l,
+                    DisplayLine::BacktraceFrame { .. } | DisplayLine::BacktraceResolved { .. }
+                )
+            })
+            .expect("backtrace child");
+        app.syscall_tab.list.selected = bt_child;
+
+        // Collapse the INNER fold (backtrace); cursor lands on the backtrace header.
+        key(&mut app, KeyCode::Left);
+        let after_inner_collapse = app.syscall_tab.list.selected;
+        // Collapse the OUTER fold (the whole syscall); cursor lands on the syscall header.
+        key(&mut app, KeyCode::Left);
+
+        // Re-expand twice. LIFO: the first Right restores the OUTER collapse's cursor (the
+        // backtrace header), the second restores the INNER collapse's cursor (the child row).
+        key(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.syscall_tab.list.selected, after_inner_collapse,
+            "first re-expand restores the most recent (outer) collapse's cursor"
+        );
+        key(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.syscall_tab.list.selected, bt_child,
+            "second re-expand restores the earlier (inner) collapse's cursor"
+        );
+    }
 }
