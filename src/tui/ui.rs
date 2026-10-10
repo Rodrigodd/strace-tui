@@ -35,6 +35,67 @@ fn underline_text_glyphs(line: Line<'_>) -> Line<'_> {
     Line::from(spans)
 }
 
+/// One visible row handed to [`render_list`]: its rendered line plus the per-row styling flags the
+/// shared renderer applies. The tab builds the `line` (its own layout) and decides the flags from
+/// its own line kinds; the renderer applies search highlight, hover background and the jump-link
+/// underline uniformly.
+struct RenderRow<'a> {
+    line: Line<'a>,
+    /// This row matched the active search.
+    is_search_match: bool,
+    /// The pointer is over this row (and it is not the selected row).
+    hovered: bool,
+    /// This row is a jump target, so underline its text glyphs while hovered (link affordance).
+    jumpable: bool,
+}
+
+/// Render one tab's visible rows into `area`, applying the styling shared by all three tabs:
+/// per-row search highlight, hover background (dimmer than the cursor; the cursor wins on the
+/// selected row, which is never marked `hovered`), the jump-link underline on a hovered jumpable
+/// row's text glyphs, and the selected-row highlight via `ListState`. `selected` / `scroll_offset`
+/// come from the tab's [`ListState`]; `visible_start` is the index of the first rendered row.
+fn render_list(
+    f: &mut Frame,
+    area: Rect,
+    rows: Vec<RenderRow>,
+    selected: usize,
+    scroll_offset: usize,
+    visible_start: usize,
+    visible_end: usize,
+) {
+    let items: Vec<ListItem> = rows
+        .into_iter()
+        .map(|row| {
+            let line = if row.hovered && row.jumpable {
+                underline_text_glyphs(row.line)
+            } else {
+                row.line
+            };
+            let mut item = if row.is_search_match {
+                ListItem::new(line).style(Style::default().bg(Color::Rgb(60, 60, 0)))
+            } else {
+                ListItem::new(line)
+            };
+            if row.hovered {
+                item = item.style(Style::default().bg(HOVER_BG));
+            }
+            item
+        })
+        .collect();
+
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let mut state = ratatui::widgets::ListState::default();
+    if selected >= visible_start && selected < visible_end {
+        state.select(Some(selected - scroll_offset));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -214,7 +275,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
     let visible_height = area.height as usize; // No borders, use full height
     app.syscall_tab.list.clamp_to_selection(visible_height);
 
-    let mut items = Vec::new();
+    let mut rows = Vec::new();
 
     // Only render items in the visible window
     let window = app.syscall_tab.list.window();
@@ -807,52 +868,29 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
             } => *is_search_match,
         };
 
-        // Hover: underline the text glyphs (every span after the tree-prefix span) of a jumpable
-        // Syscalls-tab row under the pointer, as a link affordance. The selected row is excluded so
-        // the cursor styling wins where the two overlap.
+        // Hover: the pointer is over this row, excluding the selected row so the cursor styling
+        // wins where the two overlap.
         let hovered =
             app.hovered_line == Some(line_idx) && line_idx != app.syscall_tab.list.selected;
-        let line_content = if hovered
-            && app.active_tab == super::app::Tab::Syscalls
-            && app.line_jump_target(line_idx).is_some()
-        {
-            underline_text_glyphs(line_content)
-        } else {
-            line_content
-        };
+        let jumpable = app.line_jump_target(line_idx).is_some();
 
-        // Apply search highlight style
-        let mut item = if is_search_match {
-            // Darker yellow for other matches
-            ListItem::new(line_content).style(Style::default().bg(Color::Rgb(60, 60, 0)))
-        } else {
-            ListItem::new(line_content)
-        };
-
-        // Hover background: a dimmer bg than the selected-row cursor. The cursor wins where they
-        // overlap, so the selected row keeps `highlight_style` untouched.
-        if hovered {
-            item = item.style(Style::default().bg(HOVER_BG));
-        }
-
-        items.push(item);
+        rows.push(RenderRow {
+            line: line_content,
+            is_search_match,
+            hovered,
+            jumpable,
+        });
     }
 
-    let list = List::new(items).highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+    render_list(
+        f,
+        area,
+        rows,
+        app.syscall_tab.list.selected,
+        app.syscall_tab.list.scroll_offset,
+        start,
+        end,
     );
-
-    // Calculate which item in the visible list to highlight
-    let mut state = ratatui::widgets::ListState::default();
-    if app.syscall_tab.list.selected >= start && app.syscall_tab.list.selected < end {
-        state.select(Some(
-            app.syscall_tab.list.selected - app.syscall_tab.list.scroll_offset,
-        ));
-    }
-
-    f.render_stateful_widget(list, area, &mut state);
 }
 
 fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
@@ -872,7 +910,7 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
     let end = (tab.list.scroll_offset + visible_height).min(tab.list.lines.len());
     let width = area.width as usize;
 
-    let mut items = Vec::new();
+    let mut rows = Vec::new();
     for line in &tab.list.lines[start..end] {
         let content = if line.kind == ProcessLineKind::Row {
             let arrow = if tab.expanded.contains(&line.pid) {
@@ -975,26 +1013,23 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
             Line::from(spans)
         };
 
-        let item = if line.is_search_match {
-            ListItem::new(content).style(Style::default().bg(Color::Rgb(60, 60, 0)))
-        } else {
-            ListItem::new(content)
-        };
-        items.push(item);
+        rows.push(RenderRow {
+            line: content,
+            is_search_match: line.is_search_match,
+            hovered: false,
+            jumpable: false,
+        });
     }
 
-    let list = List::new(items).highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+    render_list(
+        f,
+        area,
+        rows,
+        tab.list.selected,
+        tab.list.scroll_offset,
+        start,
+        end,
     );
-
-    let mut state = ratatui::widgets::ListState::default();
-    if tab.list.selected >= start && tab.list.selected < end {
-        state.select(Some(tab.list.selected - start));
-    }
-
-    f.render_stateful_widget(list, area, &mut state);
 }
 
 /// `  → name` for each resource an argument (or the return value, for `None`) refers to
@@ -1065,7 +1100,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
     let end = (tab.list.scroll_offset + visible_height).min(tab.list.lines.len());
     let width = area.width as usize;
 
-    let mut items = Vec::new();
+    let mut rows = Vec::new();
     for line in &tab.list.lines[start..end] {
         let arrow = |expanded: bool| if expanded { "▼" } else { "▶" };
         let prefix = match (line.kind, tab.is_expanded(line)) {
@@ -1117,26 +1152,23 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let content = Line::from(spans);
 
-        let item = if line.is_search_match {
-            ListItem::new(content).style(Style::default().bg(Color::Rgb(60, 60, 0)))
-        } else {
-            ListItem::new(content)
-        };
-        items.push(item);
+        rows.push(RenderRow {
+            line: content,
+            is_search_match: line.is_search_match,
+            hovered: false,
+            jumpable: false,
+        });
     }
 
-    let list = List::new(items).highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+    render_list(
+        f,
+        area,
+        rows,
+        tab.list.selected,
+        tab.list.scroll_offset,
+        start,
+        end,
     );
-
-    let mut state = ratatui::widgets::ListState::default();
-    if tab.list.selected >= start && tab.list.selected < end {
-        state.select(Some(tab.list.selected - start));
-    }
-
-    f.render_stateful_widget(list, area, &mut state);
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
