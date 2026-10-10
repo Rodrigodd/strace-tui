@@ -811,7 +811,7 @@ impl ProcessTabState {
     }
 
     /// Enter/Space: toggle a row, or follow a detail line to its target
-    fn activate_current(
+    pub(super) fn activate_current(
         &mut self,
         entries: &[SyscallEntry],
         hidden_pids: &HashSet<u32>,
@@ -891,6 +891,18 @@ impl ProcessTabState {
             self.scroll_offset = (self.scroll_offset + page_size).min(max_scroll);
             self.selected_line = (self.selected_line + page_size).min(self.display_lines.len() - 1);
         }
+    }
+
+    /// Mouse-wheel viewport scroll: move the window by `amount` lines, keeping the selection in view.
+    pub(super) fn scroll_wheel(&mut self, up: bool, amount: usize) {
+        super::app::scroll_viewport(
+            &mut self.scroll_offset,
+            &mut self.selected_line,
+            self.display_lines.len(),
+            self.last_visible_height,
+            up,
+            amount,
+        );
     }
 
     fn start_search(&mut self) {

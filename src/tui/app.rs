@@ -244,6 +244,9 @@ pub struct App {
     pub files_tab: FileTabState,
     pub tab_hitboxes: Vec<(Rect, Tab)>, // Filled when drawing the tab bar
     pub modal_tab_hitboxes: Vec<(Rect, FilterTab)>, // Filled when drawing the filter modal
+    /// Area of the main list, recorded each draw so a mouse click's row can be mapped to a
+    /// display-line index. Covers whichever tab's list is currently drawn.
+    pub list_area: Rect,
 
     // Flags
     pub should_quit: bool,
@@ -351,6 +354,7 @@ impl App {
             files_tab,
             tab_hitboxes: Vec::new(),
             modal_tab_hitboxes: Vec::new(),
+            list_area: Rect::default(),
             should_quit: false,
             show_help: false,
             pending_editor_open: None,
@@ -950,12 +954,118 @@ impl App {
                 {
                     self.set_filter_tab(tab);
                 }
-            } else if let Some(&(_, tab)) = self
-                .tab_hitboxes
-                .iter()
-                .find(|(rect, _)| rect.contains(pos))
-            {
+                return;
+            }
+            // A tab-bar click switches tabs regardless of which list is active.
+            if let Some(&(_, tab)) = self.tab_hitboxes.iter().find(|(rect, _)| rect.contains(pos)) {
                 self.active_tab = tab;
+                return;
+            }
+            // A click inside the list selects that row, then activates it (toggle fold / jump),
+            // mirroring the Enter key.
+            if self.list_area.contains(pos) {
+                self.click_list_row(pos.y);
+            }
+            return;
+        }
+
+        let up = match event.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        if self.show_filter_modal {
+            // The filter modal owns its own scrolling via the keyboard; leave it alone for now.
+            return;
+        }
+        self.scroll_wheel(up);
+    }
+
+    /// Scroll the active tab's viewport by a few lines without changing which item is selected,
+    /// except to keep the selection within the visible window (the renderer snaps `scroll_offset`
+    /// back to the selection otherwise, so the cursor must follow the viewport).
+    fn scroll_wheel(&mut self, up: bool) {
+        const WHEEL_LINES: usize = 3;
+        match self.active_tab {
+            Tab::Syscalls => {
+                let len = self.display_lines.len();
+                let height = self.last_visible_height;
+                scroll_viewport(
+                    &mut self.scroll_offset,
+                    &mut self.selected_line,
+                    len,
+                    height,
+                    up,
+                    WHEEL_LINES,
+                );
+            }
+            Tab::Processes => self.process_tab.scroll_wheel(up, WHEEL_LINES),
+            Tab::Files => self.files_tab.scroll_wheel(up, WHEEL_LINES),
+        }
+    }
+
+    /// Select the display line at screen row `row` and activate it, as if the user moved the
+    /// cursor there and pressed Enter. Dispatches to whichever tab is active.
+    fn click_list_row(&mut self, row: u16) {
+        match self.active_tab {
+            Tab::Syscalls => {
+                let Some(idx) =
+                    row_to_index(row, &self.list_area, self.scroll_offset, self.display_lines.len())
+                else {
+                    return;
+                };
+                self.selected_line = idx;
+                self.toggle_current_line();
+            }
+            Tab::Processes => {
+                let Some(idx) = row_to_index(
+                    row,
+                    &self.list_area,
+                    self.process_tab.scroll_offset,
+                    self.process_tab.display_lines.len(),
+                ) else {
+                    return;
+                };
+                self.process_tab.selected_line = idx;
+                match self
+                    .process_tab
+                    .activate_current(&self.entries, &self.hidden_pids)
+                {
+                    ProcessAction::None => {}
+                    ProcessAction::JumpToEntry(idx) => self.jump_to_entry(idx),
+                    ProcessAction::ToggleHidden(pid) => {
+                        let hidden = !self.hidden_pids.contains(&pid);
+                        self.set_pid_hidden(pid, hidden);
+                    }
+                    ProcessAction::OpenFilterModal => {
+                        self.open_filter_modal();
+                        self.set_filter_tab(FilterTab::Processes);
+                    }
+                }
+            }
+            Tab::Files => {
+                self.sync_files_tab();
+                let Some(idx) = row_to_index(
+                    row,
+                    &self.list_area,
+                    self.files_tab.scroll_offset,
+                    self.files_tab.display_lines.len(),
+                ) else {
+                    return;
+                };
+                self.files_tab.selected_line = idx;
+                match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
+                    FileAction::None => {}
+                    FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
+                    FileAction::ToggleHidden(resource) => {
+                        let hidden = !self.hidden_resources.contains(&resource);
+                        self.set_resource_hidden(resource, hidden);
+                    }
+                    FileAction::OpenFilterModal => {
+                        self.open_filter_modal();
+                        self.set_filter_tab(FilterTab::Files);
+                    }
+                }
             }
         }
     }
@@ -2534,6 +2644,40 @@ impl App {
     }
 }
 
+/// Map a screen `row` to a display-line index, given the list `area`, the current `scroll_offset`,
+/// and the number of lines. Returns `None` when the row is outside the list or past the last line.
+fn row_to_index(row: u16, area: &Rect, scroll_offset: usize, len: usize) -> Option<usize> {
+    if row < area.y || row >= area.y + area.height {
+        return None;
+    }
+    let idx = scroll_offset + (row - area.y) as usize;
+    (idx < len).then_some(idx)
+}
+
+/// Scroll a viewport by `amount` lines in the `up` direction, nudging `selected` only as far as
+/// needed to keep it inside the visible window. The renderer snaps `scroll_offset` back to
+/// `selected` when the selection leaves the window, so the cursor must follow the viewport.
+pub(super) fn scroll_viewport(
+    scroll_offset: &mut usize,
+    selected: &mut usize,
+    len: usize,
+    height: usize,
+    up: bool,
+    amount: usize,
+) {
+    if len == 0 || height == 0 {
+        return;
+    }
+    let max_scroll = len.saturating_sub(height);
+    if up {
+        *scroll_offset = scroll_offset.saturating_sub(amount);
+    } else {
+        *scroll_offset = (*scroll_offset + amount).min(max_scroll);
+    }
+    let last_visible = (*scroll_offset + height).min(len).saturating_sub(1);
+    *selected = (*selected).clamp(*scroll_offset, last_visible);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2712,5 +2856,72 @@ mod tests {
         key(&mut app, KeyCode::Char('a'));
         assert!(app.hidden_resources.is_empty());
         assert_eq!(visible_entry_idxs(&app), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn row_to_index_maps_rows_within_the_list_area() {
+        // List occupies rows 2..=11 (y=2, height=10), scrolled down by 5.
+        let area = Rect::new(0, 2, 80, 10);
+        assert_eq!(row_to_index(2, &area, 5, 100), Some(5)); // first visible row
+        assert_eq!(row_to_index(7, &area, 5, 100), Some(10)); // middle row
+        assert_eq!(row_to_index(11, &area, 5, 100), Some(14)); // last visible row
+    }
+
+    #[test]
+    fn row_to_index_rejects_rows_outside_the_list() {
+        let area = Rect::new(0, 2, 80, 10);
+        assert_eq!(row_to_index(1, &area, 0, 100), None); // above the list
+        assert_eq!(row_to_index(12, &area, 0, 100), None); // below the list
+    }
+
+    #[test]
+    fn row_to_index_rejects_rows_past_the_last_line() {
+        // Only 3 lines exist; the list area is taller than the content.
+        let area = Rect::new(0, 2, 80, 10);
+        assert_eq!(row_to_index(2, &area, 0, 3), Some(0));
+        assert_eq!(row_to_index(4, &area, 0, 3), Some(2)); // last real line
+        assert_eq!(row_to_index(5, &area, 0, 3), None); // first empty row
+    }
+
+    #[test]
+    fn scroll_viewport_down_moves_window_and_follows_selection() {
+        let (mut scroll, mut sel) = (0usize, 0usize);
+        // 100 lines, window of 10, scroll down 3.
+        scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 3);
+        assert_eq!(scroll, 3);
+        // Selection was at 0, now off the top of the window, so it follows to the first visible row.
+        assert_eq!(sel, 3);
+    }
+
+    #[test]
+    fn scroll_viewport_up_moves_window_and_follows_selection() {
+        let (mut scroll, mut sel) = (20usize, 29usize);
+        scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
+        assert_eq!(scroll, 17);
+        // Selection 29 is now below the window (17..=26), clamped to the last visible row.
+        assert_eq!(sel, 26);
+    }
+
+    #[test]
+    fn scroll_viewport_clamps_at_the_ends() {
+        // Already at the top: scrolling up is a no-op.
+        let (mut scroll, mut sel) = (0usize, 0usize);
+        scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
+        assert_eq!((scroll, sel), (0, 0));
+
+        // Near the bottom: scroll_offset cannot exceed len - height.
+        let (mut scroll, mut sel) = (88usize, 95usize);
+        scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 5);
+        assert_eq!(scroll, 90); // 100 - 10
+        assert_eq!(sel, 95); // still inside the window 90..=99
+    }
+
+    #[test]
+    fn scroll_viewport_handles_empty_and_short_lists() {
+        let (mut scroll, mut sel) = (0usize, 0usize);
+        scroll_viewport(&mut scroll, &mut sel, 0, 10, false, 3); // empty
+        assert_eq!((scroll, sel), (0, 0));
+        scroll_viewport(&mut scroll, &mut sel, 5, 10, false, 3); // fewer lines than window
+        assert_eq!(scroll, 0); // max_scroll is 0
     }
 }

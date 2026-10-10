@@ -439,7 +439,7 @@ impl FileTabState {
     }
 
     /// Enter/Space: toggle a resource or group, or jump to an access's syscall
-    fn activate_current(&mut self, ctx: &FileCtx) -> FileAction {
+    pub(super) fn activate_current(&mut self, ctx: &FileCtx) -> FileAction {
         let Some(line) = self.selected().cloned() else {
             return FileAction::None;
         };
@@ -565,7 +565,17 @@ impl FileTabState {
         }
     }
 
-    // ----- Line contents -----
+    /// Mouse-wheel viewport scroll: move the window by `amount` lines, keeping the selection in view.
+    pub(super) fn scroll_wheel(&mut self, up: bool, amount: usize) {
+        super::app::scroll_viewport(
+            &mut self.scroll_offset,
+            &mut self.selected_line,
+            self.display_lines.len(),
+            self.last_visible_height,
+            up,
+            amount,
+        );
+    }
 
     /// Contents of an info line
     fn info_line(&self, line: &FileLine, ctx: &FileCtx) -> Option<InfoLine> {

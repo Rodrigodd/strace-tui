@@ -29,6 +29,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Draw tab bar
     draw_tab_bar(f, app, chunks[1]);
 
+    // Record the list area so mouse clicks can map a screen row to a display-line index.
+    app.list_area = chunks[2];
+
     // Draw main list
     let search_state = match app.active_tab {
         Tab::Syscalls => {
@@ -1252,6 +1255,13 @@ fn draw_help(f: &mut Frame) {
         Line::from("  Click       Switch to clicked tab"),
         Line::from("  Enter       Jump to syscall/process"),
         Line::from("  Enter (arg) Jump to its file"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Mouse:",
+            Style::default().add_modifier(Modifier::UNDERLINED),
+        )),
+        Line::from("  Wheel       Scroll the list"),
+        Line::from("  Click       Select + toggle/jump"),
         Line::from(""),
         Line::from(Span::styled(
             "Press ? or Esc to close help",
