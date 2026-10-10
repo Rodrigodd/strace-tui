@@ -309,6 +309,8 @@ impl FileTabState {
         if !self.list.search.query.is_empty() {
             self.update_search_matches(ctx, false);
         }
+
+        self.list.note_rebuild();
     }
 
     fn line_of(&self, resource: usize, kind: FileLineKind) -> Option<usize> {
@@ -383,6 +385,9 @@ impl FileTabState {
         let Some(line) = self.selected().cloned() else {
             return;
         };
+        // Remember the cursor + scroll so a later Right re-expand of this fold returns here.
+        let saved_line = self.list.selected;
+        let saved_scroll = self.list.scroll_offset;
         let r = line.resource;
         match line.kind {
             FileLineKind::Access { .. } | FileLineKind::LifetimeInfo { .. } => {
@@ -405,6 +410,7 @@ impl FileTabState {
                 self.select_line(r, FileLineKind::Resource);
             }
         }
+        self.list.push_fold(saved_line, saved_scroll);
     }
 
     /// Right: expand the selected resource or group
@@ -424,6 +430,11 @@ impl FileTabState {
         };
         if changed {
             self.rebuild_display_lines(ctx);
+            // Restore the cursor saved by the matching Left collapse, if still valid.
+            if let Some((line, scroll)) = self.list.pop_fold() {
+                self.list.selected = line;
+                self.list.scroll_offset = scroll;
+            }
         }
     }
 
@@ -493,6 +504,11 @@ impl FileTabState {
         }
 
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+        // Only the Left/Right collapse-reexpand pair preserves the fold cursor stack; any other
+        // key invalidates it.
+        if !matches!(event.code, KeyCode::Left | KeyCode::Right) {
+            self.list.clear_folds();
+        }
         match event.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.list.selected = self.list.selected.saturating_sub(1);
@@ -1294,5 +1310,49 @@ mod tests {
         assert_eq!(counts, ["9999", "10k", "999k", "1.2M", "12M"]);
         assert_eq!(format_pids_short(&[4194304]), "4194304    ");
         assert_eq!(format_pids_short(&[12, 13]), "     12,...");
+    }
+
+    #[test]
+    fn left_then_right_restores_the_cursor() {
+        let (entries, files) = parse(TRACE);
+        let hidden_syscalls: HashSet<String> = HashSet::new();
+        let hidden_pids: HashSet<u32> = HashSet::new();
+        let ctx = FileCtx {
+            files: &files,
+            entries: &entries,
+            hidden_syscalls: &hidden_syscalls,
+            hidden_pids: &hidden_pids,
+            hidden_resources: &HashSet::new(),
+        };
+        let mut state = FileTabState::new(&ctx);
+        state.list.visible_height = 40;
+
+        // Expand resource 0 and its lifetime, landing the cursor on an access row.
+        state.go_to_access(&ctx, 0, Some(0), 3);
+        let child = state.list.selected;
+        let child_kind = selected_kind(&state);
+        assert!(matches!(child_kind, FileLineKind::Access { .. }));
+
+        let key = |state: &mut FileTabState, code: KeyCode| {
+            state.handle_key(KeyEvent::from(code), &ctx);
+        };
+
+        // Left collapses the lifetime group (cursor jumps to its header); Right re-expands and
+        // returns the cursor to the access row it was on.
+        key(&mut state, KeyCode::Left);
+        assert_ne!(selected_kind(&state), child_kind);
+        key(&mut state, KeyCode::Right);
+        assert_eq!(state.list.selected, child);
+        assert_eq!(
+            selected_kind(&state),
+            child_kind,
+            "re-expanding restores the cursor to the collapsed access row"
+        );
+
+        // Consume-on-use: moving then expanding again does not jump back.
+        key(&mut state, KeyCode::Up);
+        let moved = state.list.selected;
+        key(&mut state, KeyCode::Right);
+        assert_eq!(state.list.selected, moved);
     }
 }
