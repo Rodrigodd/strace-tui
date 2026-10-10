@@ -8,6 +8,7 @@ use crate::parser::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 /// What `toggle_current_visibility` hides
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +248,9 @@ pub struct App {
     /// Area of the main list, recorded each draw so a mouse click's row can be mapped to a
     /// display-line index. Covers whichever tab's list is currently drawn.
     pub list_area: Rect,
+    /// Last left-click (tab, screen row, time), used to detect a double-click: a second click on
+    /// the same tab and row within [`DOUBLE_CLICK`] activates the row instead of only selecting it.
+    last_click: Option<(Tab, u16, Instant)>,
 
     // Flags
     pub should_quit: bool,
@@ -355,6 +359,7 @@ impl App {
             tab_hitboxes: Vec::new(),
             modal_tab_hitboxes: Vec::new(),
             list_area: Rect::default(),
+            last_click: None,
             should_quit: false,
             show_help: false,
             pending_editor_open: None,
@@ -961,8 +966,8 @@ impl App {
                 self.active_tab = tab;
                 return;
             }
-            // A click inside the list selects that row, then activates it (toggle fold / jump),
-            // mirroring the Enter key.
+            // A click inside the list selects that row; a double-click on the same row then
+            // activates it (toggle fold / jump), mirroring the Enter key.
             if self.list_area.contains(pos) {
                 self.click_list_row(pos.y);
             }
@@ -981,9 +986,8 @@ impl App {
         self.scroll_wheel(up);
     }
 
-    /// Scroll the active tab's viewport by a few lines without changing which item is selected,
-    /// except to keep the selection within the visible window (the renderer snaps `scroll_offset`
-    /// back to the selection otherwise, so the cursor must follow the viewport).
+    /// Scroll the active tab's viewport by a few lines, moving the selection with it so the cursor
+    /// stays at the same screen row (like PageUp/PageDown), clamped to the list ends.
     fn scroll_wheel(&mut self, up: bool) {
         const WHEEL_LINES: usize = 3;
         match self.active_tab {
@@ -1004,29 +1008,66 @@ impl App {
         }
     }
 
-    /// Select the display line at screen row `row` and activate it, as if the user moved the
-    /// cursor there and pressed Enter. Dispatches to whichever tab is active.
+    /// Handle a left-click at screen row `row` inside the list. A single click moves the selection
+    /// to that line; a double-click (a second click on the same tab and row within
+    /// [`DOUBLE_CLICK`]) also activates it, as if the user pressed Enter there. A click past the
+    /// last line is ignored and leaves the selection unchanged.
     fn click_list_row(&mut self, row: u16) {
-        match self.active_tab {
-            Tab::Syscalls => {
-                let Some(idx) =
-                    row_to_index(row, &self.list_area, self.scroll_offset, self.display_lines.len())
-                else {
-                    return;
-                };
-                self.selected_line = idx;
-                self.toggle_current_line();
-            }
+        let tab = self.active_tab;
+        if tab == Tab::Files {
+            self.sync_files_tab();
+        }
+        let (scroll_offset, len) = match tab {
+            Tab::Syscalls => (self.scroll_offset, self.display_lines.len()),
+            Tab::Processes => (
+                self.process_tab.scroll_offset,
+                self.process_tab.display_lines.len(),
+            ),
+            Tab::Files => (
+                self.files_tab.scroll_offset,
+                self.files_tab.display_lines.len(),
+            ),
+        };
+        let Some(idx) = row_to_index(row, &self.list_area, scroll_offset, len) else {
+            // Click landed below the last row (empty space): keep the current selection and do
+            // not register it as a click, so it cannot complete a double-click.
+            self.last_click = None;
+            return;
+        };
+
+        // Move the selection to the clicked row (single-click behavior).
+        match tab {
+            Tab::Syscalls => self.selected_line = idx,
+            Tab::Processes => self.process_tab.selected_line = idx,
+            Tab::Files => self.files_tab.selected_line = idx,
+        }
+
+        // Detect a double-click: a prior click on the same tab and row within the window.
+        let now = Instant::now();
+        let double_click = matches!(
+            self.last_click,
+            Some((prev_tab, prev_row, prev_time))
+                if prev_tab == tab && prev_row == row && now.duration_since(prev_time) <= DOUBLE_CLICK
+        );
+        // A completed double-click resets the state so a third click starts fresh; a single click
+        // records itself as the potential first half of a double-click.
+        self.last_click = if double_click {
+            None
+        } else {
+            Some((tab, row, now))
+        };
+
+        if double_click {
+            self.activate_clicked_row(tab);
+        }
+    }
+
+    /// Activate the currently selected row of `tab`, dispatching to the same toggle/jump paths the
+    /// Enter key uses.
+    fn activate_clicked_row(&mut self, tab: Tab) {
+        match tab {
+            Tab::Syscalls => self.toggle_current_line(),
             Tab::Processes => {
-                let Some(idx) = row_to_index(
-                    row,
-                    &self.list_area,
-                    self.process_tab.scroll_offset,
-                    self.process_tab.display_lines.len(),
-                ) else {
-                    return;
-                };
-                self.process_tab.selected_line = idx;
                 match self
                     .process_tab
                     .activate_current(&self.entries, &self.hidden_pids)
@@ -1043,30 +1084,18 @@ impl App {
                     }
                 }
             }
-            Tab::Files => {
-                self.sync_files_tab();
-                let Some(idx) = row_to_index(
-                    row,
-                    &self.list_area,
-                    self.files_tab.scroll_offset,
-                    self.files_tab.display_lines.len(),
-                ) else {
-                    return;
-                };
-                self.files_tab.selected_line = idx;
-                match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
-                    FileAction::None => {}
-                    FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
-                    FileAction::ToggleHidden(resource) => {
-                        let hidden = !self.hidden_resources.contains(&resource);
-                        self.set_resource_hidden(resource, hidden);
-                    }
-                    FileAction::OpenFilterModal => {
-                        self.open_filter_modal();
-                        self.set_filter_tab(FilterTab::Files);
-                    }
+            Tab::Files => match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
+                FileAction::None => {}
+                FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
+                FileAction::ToggleHidden(resource) => {
+                    let hidden = !self.hidden_resources.contains(&resource);
+                    self.set_resource_hidden(resource, hidden);
                 }
-            }
+                FileAction::OpenFilterModal => {
+                    self.open_filter_modal();
+                    self.set_filter_tab(FilterTab::Files);
+                }
+            },
         }
     }
 
@@ -2644,6 +2673,9 @@ impl App {
     }
 }
 
+/// Maximum time between two left-clicks on the same list row for them to count as a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 /// Map a screen `row` to a display-line index, given the list `area`, the current `scroll_offset`,
 /// and the number of lines. Returns `None` when the row is outside the list or past the last line.
 fn row_to_index(row: u16, area: &Rect, scroll_offset: usize, len: usize) -> Option<usize> {
@@ -2654,9 +2686,10 @@ fn row_to_index(row: u16, area: &Rect, scroll_offset: usize, len: usize) -> Opti
     (idx < len).then_some(idx)
 }
 
-/// Scroll a viewport by `amount` lines in the `up` direction, nudging `selected` only as far as
-/// needed to keep it inside the visible window. The renderer snaps `scroll_offset` back to
-/// `selected` when the selection leaves the window, so the cursor must follow the viewport.
+/// Scroll a viewport by `amount` lines in the `up` direction, moving `selected` by the same amount
+/// so the cursor stays at the same screen row (matching PageUp/PageDown and Ctrl-U/Ctrl-D). The
+/// selection is then clamped to the visible window, which also handles the ends of the list where
+/// the viewport can no longer move but the cursor still can.
 pub(super) fn scroll_viewport(
     scroll_offset: &mut usize,
     selected: &mut usize,
@@ -2671,8 +2704,10 @@ pub(super) fn scroll_viewport(
     let max_scroll = len.saturating_sub(height);
     if up {
         *scroll_offset = scroll_offset.saturating_sub(amount);
+        *selected = selected.saturating_sub(amount);
     } else {
         *scroll_offset = (*scroll_offset + amount).min(max_scroll);
+        *selected = (*selected + amount).min(len - 1);
     }
     let last_visible = (*scroll_offset + height).min(len).saturating_sub(1);
     *selected = (*selected).clamp(*scroll_offset, last_visible);
@@ -2700,6 +2735,16 @@ mod tests {
 
     fn key(app: &mut App, code: KeyCode) {
         app.handle_event(KeyEvent::from(code));
+    }
+
+    /// A left-button-down mouse event at column 0 of screen `row`.
+    fn mouse_click(row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
     }
 
     fn visible_pids(app: &App) -> Vec<u32> {
@@ -2884,36 +2929,39 @@ mod tests {
     }
 
     #[test]
-    fn scroll_viewport_down_moves_window_and_follows_selection() {
+    fn scroll_viewport_down_moves_selection_with_the_window() {
         let (mut scroll, mut sel) = (0usize, 0usize);
-        // 100 lines, window of 10, scroll down 3.
+        // 100 lines, window of 10, scroll down 3: both the window and the cursor move by 3, so the
+        // selection stays on the same screen row.
         scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 3);
         assert_eq!(scroll, 3);
-        // Selection was at 0, now off the top of the window, so it follows to the first visible row.
         assert_eq!(sel, 3);
     }
 
     #[test]
-    fn scroll_viewport_up_moves_window_and_follows_selection() {
+    fn scroll_viewport_up_moves_selection_with_the_window() {
         let (mut scroll, mut sel) = (20usize, 29usize);
+        // Cursor is on the last visible row (29, window 20..=29); scrolling up 3 moves both by 3,
+        // keeping it on the last visible row of the new window (17..=26).
         scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
         assert_eq!(scroll, 17);
-        // Selection 29 is now below the window (17..=26), clamped to the last visible row.
         assert_eq!(sel, 26);
     }
 
     #[test]
-    fn scroll_viewport_clamps_at_the_ends() {
-        // Already at the top: scrolling up is a no-op.
-        let (mut scroll, mut sel) = (0usize, 0usize);
+    fn scroll_viewport_clamps_cursor_when_window_cannot_move() {
+        // Already at the top: scrolling up pins the window but the cursor still rises to row 0.
+        let (mut scroll, mut sel) = (0usize, 5usize);
         scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
-        assert_eq!((scroll, sel), (0, 0));
+        assert_eq!(scroll, 0);
+        assert_eq!(sel, 2); // moved up 3 from 5
 
-        // Near the bottom: scroll_offset cannot exceed len - height.
-        let (mut scroll, mut sel) = (88usize, 95usize);
+        // Near the bottom: scroll_offset cannot exceed len - height, but the cursor keeps moving
+        // down within the clamped window.
+        let (mut scroll, mut sel) = (88usize, 90usize);
         scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 5);
         assert_eq!(scroll, 90); // 100 - 10
-        assert_eq!(sel, 95); // still inside the window 90..=99
+        assert_eq!(sel, 95); // moved down 5 from 90, inside window 90..=99
     }
 
     #[test]
@@ -2923,5 +2971,74 @@ mod tests {
         assert_eq!((scroll, sel), (0, 0));
         scroll_viewport(&mut scroll, &mut sel, 5, 10, false, 3); // fewer lines than window
         assert_eq!(scroll, 0); // max_scroll is 0
+        assert_eq!(sel, 3); // cursor still advances within the short list
+    }
+
+    /// The list area starts at the very top so a screen row equals a display-line index
+    /// (scroll_offset 0), which keeps the click-coordinate math obvious in these tests.
+    fn with_full_list_area(app: &mut App) {
+        app.list_area = Rect::new(0, 0, 80, 40);
+    }
+
+    #[test]
+    fn single_click_selects_without_activating() {
+        let mut app = app(TRACE);
+        with_full_list_area(&mut app);
+        assert!(app.expanded_items.is_empty());
+
+        // Row 1 is the second syscall header (fork). One click only moves the selection.
+        app.handle_mouse(mouse_click(1));
+        assert_eq!(app.selected_line, 1);
+        assert!(
+            app.expanded_items.is_empty(),
+            "a single click must not toggle the fold"
+        );
+    }
+
+    #[test]
+    fn double_click_activates_the_selected_row() {
+        let mut app = app(TRACE);
+        with_full_list_area(&mut app);
+        let entry_idx = app.display_lines[1].entry_idx();
+
+        // Two clicks on the same row within the window toggle the fold like Enter.
+        app.handle_mouse(mouse_click(1));
+        app.handle_mouse(mouse_click(1));
+        assert!(
+            app.expanded_items.contains(&entry_idx),
+            "a double click should expand the header"
+        );
+
+        // A third click starts a fresh selection and does not re-toggle on its own.
+        app.handle_mouse(mouse_click(1));
+        assert!(
+            app.expanded_items.contains(&entry_idx),
+            "a lone click after a double click must not toggle"
+        );
+    }
+
+    #[test]
+    fn clicks_on_different_rows_do_not_form_a_double_click() {
+        let mut app = app(TRACE);
+        with_full_list_area(&mut app);
+
+        app.handle_mouse(mouse_click(0));
+        app.handle_mouse(mouse_click(1)); // different row -> only selects
+        assert_eq!(app.selected_line, 1);
+        assert!(
+            app.expanded_items.is_empty(),
+            "clicks on different rows must not activate either"
+        );
+    }
+
+    #[test]
+    fn click_past_the_last_row_keeps_the_selection() {
+        let mut app = app(TRACE);
+        with_full_list_area(&mut app);
+        app.selected_line = 2;
+
+        // TRACE has 5 entries (display lines 0..=4); row 20 is empty space.
+        app.handle_mouse(mouse_click(20));
+        assert_eq!(app.selected_line, 2, "an empty-space click changes nothing");
     }
 }

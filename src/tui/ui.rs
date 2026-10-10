@@ -1261,7 +1261,8 @@ fn draw_help(f: &mut Frame) {
             Style::default().add_modifier(Modifier::UNDERLINED),
         )),
         Line::from("  Wheel       Scroll the list"),
-        Line::from("  Click       Select + toggle/jump"),
+        Line::from("  Click       Select a row"),
+        Line::from("  Dbl-click   Toggle/jump (like Enter)"),
         Line::from(""),
         Line::from(Span::styled(
             "Press ? or Esc to close help",
