@@ -144,8 +144,7 @@ pub enum FilterTab {
 }
 
 impl FilterTab {
-    pub const ALL: [FilterTab; 3] =
-        [FilterTab::Syscalls, FilterTab::Processes, FilterTab::Files];
+    pub const ALL: [FilterTab; 3] = [FilterTab::Syscalls, FilterTab::Processes, FilterTab::Files];
 
     /// Position in `ALL`, used to index the modal's per-tab saved positions
     pub fn index(self) -> usize {
@@ -200,6 +199,53 @@ impl SearchState {
     }
 }
 
+/// State owned by the Syscalls tab: the flattened `DisplayLine` tree, its selection/scroll
+/// position, the fold sets, and the tab's own search. Mirrors `ProcessTabState` / `FileTabState`
+/// so all three tabs expose the same list surface. The shared data the tab renders against
+/// (`entries`, `files`, `process_graph`, the `hidden_*` sets) stays on `App`; the methods that
+/// coordinate the Syscalls tab with that data also stay on `App` and reach this state through
+/// `self.syscall_tab`.
+pub struct SyscallTabState {
+    pub display_lines: Vec<DisplayLine>,
+    pub selected_line: usize,
+    pub scroll_offset: usize,
+    pub expanded_items: HashSet<usize>,
+    pub expanded_arguments: HashSet<usize>,
+    pub expanded_backtraces: HashSet<usize>,
+    pub last_visible_height: usize,
+    /// Remember position before collapse, for the right-arrow re-expand
+    pub last_collapsed_position: Option<usize>,
+    /// Remember scroll_offset before collapse
+    pub last_collapsed_scroll: Option<usize>,
+    pub search_state: SearchState,
+    /// Ghost mode: show hidden syscalls dimmed instead of removing them
+    pub show_hidden: bool,
+}
+
+impl SyscallTabState {
+    pub fn new() -> Self {
+        Self {
+            display_lines: Vec::new(),
+            selected_line: 0,
+            scroll_offset: 0,
+            expanded_items: HashSet::new(),
+            expanded_arguments: HashSet::new(),
+            expanded_backtraces: HashSet::new(),
+            last_visible_height: 20,
+            last_collapsed_position: None,
+            last_collapsed_scroll: None,
+            search_state: SearchState::new(),
+            show_hidden: false,
+        }
+    }
+}
+
+impl Default for SyscallTabState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct App {
     // Data
     pub entries: Vec<SyscallEntry>,
@@ -210,17 +256,6 @@ pub struct App {
     /// Files, pipes, sockets, ... touched by the trace
     pub files: FileAnalysis,
 
-    // UI State
-    pub display_lines: Vec<DisplayLine>,
-    pub selected_line: usize,
-    pub scroll_offset: usize,
-    pub expanded_items: HashSet<usize>,
-    pub expanded_arguments: HashSet<usize>,
-    pub expanded_backtraces: HashSet<usize>,
-    pub last_visible_height: usize, // Track for page scrolling
-    pub last_collapsed_position: Option<usize>, // Remember position before collapse for right arrow
-    pub last_collapsed_scroll: Option<usize>, // Remember scroll_offset before collapse
-
     // Filter state
     pub hidden_syscalls: HashSet<String>,
     /// Hidden processes, shared by the Syscalls, Processes and Files tabs
@@ -230,15 +265,14 @@ pub struct App {
     /// Cache of entry indices hidden because every resource they touch is hidden.
     /// Rebuilt by `recompute_hidden_file_entries` whenever `hidden_resources` changes.
     pub hidden_file_entries: HashSet<usize>,
-    pub show_hidden: bool,
     pub show_filter_modal: bool,
     pub filter_modal_state: FilterModalState,
 
     // Search state
-    pub search_state: SearchState,
     pub modal_search_state: SearchState,
 
     // Tabs
+    pub syscall_tab: SyscallTabState,
     pub active_tab: Tab,
     pub process_tab: ProcessTabState,
     pub files_tab: FileTabState,
@@ -329,20 +363,10 @@ impl App {
             file_path,
             process_graph,
             files,
-            display_lines: Vec::new(),
-            selected_line: 0,
-            scroll_offset: 0,
-            expanded_items: HashSet::new(),
-            expanded_arguments: HashSet::new(),
-            expanded_backtraces: HashSet::new(),
-            last_visible_height: 20, // Default, will be updated on first draw
-            last_collapsed_position: None,
-            last_collapsed_scroll: None,
             hidden_syscalls,
             hidden_pids: HashSet::new(),
             hidden_resources: HashSet::new(),
             hidden_file_entries: HashSet::new(),
-            show_hidden: false,
             show_filter_modal: false,
             filter_modal_state: FilterModalState {
                 syscall_list,
@@ -351,9 +375,9 @@ impl App {
                 scroll_offset: 0,
                 positions: [(0, 0); 3],
             },
-            search_state: SearchState::new(),
             modal_search_state: SearchState::new(),
             active_tab: Tab::Syscalls,
+            syscall_tab: SyscallTabState::new(),
             process_tab,
             files_tab,
             tab_hitboxes: Vec::new(),
@@ -369,7 +393,7 @@ impl App {
     }
 
     pub fn update_visible_height(&mut self, height: usize) {
-        self.last_visible_height = height;
+        self.syscall_tab.last_visible_height = height;
     }
 
     /// Converts TreePrefix array to display string. Each element renders to fixed-width string
@@ -451,33 +475,39 @@ impl App {
 
     fn rebuild_display_lines(&mut self) {
         // Remember which entry we're looking at before rebuilding
-        let current_entry_idx = if self.selected_line < self.display_lines.len() {
-            Some(self.display_lines[self.selected_line].entry_idx())
-        } else {
-            None
-        };
-        let cursor_screen_pos = self.selected_line.saturating_sub(self.scroll_offset);
+        let current_entry_idx =
+            if self.syscall_tab.selected_line < self.syscall_tab.display_lines.len() {
+                Some(self.syscall_tab.display_lines[self.syscall_tab.selected_line].entry_idx())
+            } else {
+                None
+            };
+        let cursor_screen_pos = self
+            .syscall_tab
+            .selected_line
+            .saturating_sub(self.syscall_tab.scroll_offset);
 
-        self.display_lines.clear();
+        self.syscall_tab.display_lines.clear();
 
         for (idx, entry) in self.entries.iter().enumerate() {
             // Check if this syscall should be hidden
             let is_hidden = self.is_entry_hidden(idx);
 
             // Skip hidden items unless show_hidden is true
-            if is_hidden && !self.show_hidden {
+            if is_hidden && !self.syscall_tab.show_hidden {
                 continue;
             }
 
             // Always add the syscall header
-            self.display_lines.push(DisplayLine::SyscallHeader {
-                entry_idx: idx,
-                is_hidden,
-                is_search_match: false,
-            });
+            self.syscall_tab
+                .display_lines
+                .push(DisplayLine::SyscallHeader {
+                    entry_idx: idx,
+                    is_hidden,
+                    is_search_match: false,
+                });
 
             // Add expanded details if item is expanded
-            if self.expanded_items.contains(&idx) {
+            if self.syscall_tab.expanded_items.contains(&idx) {
                 // Collect all top-level items to determine which is last
                 let has_arguments = !entry.arguments.is_empty();
                 let has_return = entry.return_value.is_some();
@@ -526,14 +556,16 @@ impl App {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
 
-                    self.display_lines.push(DisplayLine::ArgumentsHeader {
-                        entry_idx: idx,
-                        tree_prefix: prefix,
-                        is_search_match: false,
-                    });
+                    self.syscall_tab
+                        .display_lines
+                        .push(DisplayLine::ArgumentsHeader {
+                            entry_idx: idx,
+                            tree_prefix: prefix,
+                            is_search_match: false,
+                        });
 
                     // Add arguments if expanded
-                    if self.expanded_arguments.contains(&idx) {
+                    if self.syscall_tab.expanded_arguments.contains(&idx) {
                         let args = split_arguments(&entry.arguments);
                         let nested_base = Self::build_nested_prefix(&prefix, is_last);
 
@@ -541,12 +573,14 @@ impl App {
                             let is_last_arg = arg_idx == args.len() - 1;
                             let arg_prefix = Self::build_tree_prefix(&nested_base, is_last_arg);
 
-                            self.display_lines.push(DisplayLine::ArgumentLine {
-                                entry_idx: idx,
-                                arg_idx,
-                                tree_prefix: arg_prefix,
-                                is_search_match: false,
-                            });
+                            self.syscall_tab
+                                .display_lines
+                                .push(DisplayLine::ArgumentLine {
+                                    entry_idx: idx,
+                                    arg_idx,
+                                    tree_prefix: arg_prefix,
+                                    is_search_match: false,
+                                });
                         }
                     }
                     item_idx += 1;
@@ -556,11 +590,13 @@ impl App {
                 if has_return {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
-                    self.display_lines.push(DisplayLine::ReturnValue {
-                        entry_idx: idx,
-                        tree_prefix: prefix,
-                        is_search_match: false,
-                    });
+                    self.syscall_tab
+                        .display_lines
+                        .push(DisplayLine::ReturnValue {
+                            entry_idx: idx,
+                            tree_prefix: prefix,
+                            is_search_match: false,
+                        });
                     item_idx += 1;
                 }
 
@@ -568,7 +604,7 @@ impl App {
                 if has_error {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
-                    self.display_lines.push(DisplayLine::Error {
+                    self.syscall_tab.display_lines.push(DisplayLine::Error {
                         entry_idx: idx,
                         tree_prefix: prefix,
                         is_search_match: false,
@@ -580,7 +616,7 @@ impl App {
                 if has_duration {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
-                    self.display_lines.push(DisplayLine::Duration {
+                    self.syscall_tab.display_lines.push(DisplayLine::Duration {
                         entry_idx: idx,
                         tree_prefix: prefix,
                         is_search_match: false,
@@ -592,7 +628,7 @@ impl App {
                 if has_signal {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
-                    self.display_lines.push(DisplayLine::Signal {
+                    self.syscall_tab.display_lines.push(DisplayLine::Signal {
                         entry_idx: idx,
                         tree_prefix: prefix,
                         is_search_match: false,
@@ -604,7 +640,7 @@ impl App {
                 if has_exit {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
-                    self.display_lines.push(DisplayLine::Exit {
+                    self.syscall_tab.display_lines.push(DisplayLine::Exit {
                         entry_idx: idx,
                         tree_prefix: prefix,
                         is_search_match: false,
@@ -616,11 +652,13 @@ impl App {
                 if has_reference {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
-                    self.display_lines.push(DisplayLine::EntryReference {
-                        entry_idx: idx,
-                        tree_prefix: prefix,
-                        is_search_match: false,
-                    });
+                    self.syscall_tab
+                        .display_lines
+                        .push(DisplayLine::EntryReference {
+                            entry_idx: idx,
+                            tree_prefix: prefix,
+                            is_search_match: false,
+                        });
                     item_idx += 1;
                 }
 
@@ -629,14 +667,16 @@ impl App {
                     let is_last = item_idx == total_items - 1;
                     let prefix = Self::build_tree_prefix(&base_prefix, is_last);
 
-                    self.display_lines.push(DisplayLine::BacktraceHeader {
-                        entry_idx: idx,
-                        tree_prefix: prefix,
-                        is_search_match: false,
-                    });
+                    self.syscall_tab
+                        .display_lines
+                        .push(DisplayLine::BacktraceHeader {
+                            entry_idx: idx,
+                            tree_prefix: prefix,
+                            is_search_match: false,
+                        });
 
                     // Add backtrace frames if expanded
-                    if self.expanded_backtraces.contains(&idx) {
+                    if self.syscall_tab.expanded_backtraces.contains(&idx) {
                         let nested_base = Self::build_nested_prefix(&prefix, is_last);
 
                         // Collect all frames (flattened with resolved frames replacing raw)
@@ -663,20 +703,24 @@ impl App {
                                 Self::build_tree_prefix(&nested_base, is_last_in_list);
 
                             if let Some(resolved_idx) = resolved_idx_opt {
-                                self.display_lines.push(DisplayLine::BacktraceResolved {
-                                    entry_idx: idx,
-                                    frame_idx: *frame_idx,
-                                    resolved_idx: *resolved_idx,
-                                    tree_prefix: item_prefix,
-                                    is_search_match: false,
-                                });
+                                self.syscall_tab.display_lines.push(
+                                    DisplayLine::BacktraceResolved {
+                                        entry_idx: idx,
+                                        frame_idx: *frame_idx,
+                                        resolved_idx: *resolved_idx,
+                                        tree_prefix: item_prefix,
+                                        is_search_match: false,
+                                    },
+                                );
                             } else {
-                                self.display_lines.push(DisplayLine::BacktraceFrame {
-                                    entry_idx: idx,
-                                    frame_idx: *frame_idx,
-                                    tree_prefix: item_prefix,
-                                    is_search_match: false,
-                                });
+                                self.syscall_tab
+                                    .display_lines
+                                    .push(DisplayLine::BacktraceFrame {
+                                        entry_idx: idx,
+                                        frame_idx: *frame_idx,
+                                        tree_prefix: item_prefix,
+                                        is_search_match: false,
+                                    });
                             }
                         }
                     }
@@ -685,30 +729,37 @@ impl App {
         }
 
         // Clamp selection to valid range
-        if self.selected_line >= self.display_lines.len() && !self.display_lines.is_empty() {
-            self.selected_line = self.display_lines.len() - 1;
+        if self.syscall_tab.selected_line >= self.syscall_tab.display_lines.len()
+            && !self.syscall_tab.display_lines.is_empty()
+        {
+            self.syscall_tab.selected_line = self.syscall_tab.display_lines.len() - 1;
         }
 
         // Update search matches if search is active (without moving cursor)
-        if !self.search_state.matches.is_empty() {
+        if !self.syscall_tab.search_state.matches.is_empty() {
             self.update_search_matches_internal(false);
         }
 
         // Restore cursor to the same entry
         if let Some(entry_idx) = current_entry_idx
             && self
+                .syscall_tab
                 .display_lines
-                .get(self.selected_line)
+                .get(self.syscall_tab.selected_line)
                 .is_none_or(|x| x.entry_idx() != entry_idx)
         {
-            self.selected_line = self
+            self.syscall_tab.selected_line = self
+                .syscall_tab
                 .display_lines
                 .iter()
                 .position(|line| line.entry_idx() >= entry_idx)
                 .unwrap_or(0);
 
             // Restore cursor screen position
-            self.scroll_offset = self.selected_line.saturating_sub(cursor_screen_pos);
+            self.syscall_tab.scroll_offset = self
+                .syscall_tab
+                .selected_line
+                .saturating_sub(cursor_screen_pos);
         }
 
         // Hidden syscalls or processes may have changed
@@ -756,7 +807,11 @@ impl App {
 
     /// Resources referenced by the selected argument or return value line
     fn selected_resource_ref(&self) -> Option<(usize, ResourceRef)> {
-        let (entry_idx, arg_idx) = match self.display_lines.get(self.selected_line)? {
+        let (entry_idx, arg_idx) = match self
+            .syscall_tab
+            .display_lines
+            .get(self.syscall_tab.selected_line)?
+        {
             DisplayLine::ArgumentLine {
                 entry_idx, arg_idx, ..
             } => (*entry_idx, Some(*arg_idx)),
@@ -776,7 +831,7 @@ impl App {
     /// a split-syscall reference pointing at the other half. Foldable headers and plain lines
     /// return `None` because they toggle or do nothing rather than jump.
     pub(super) fn line_jump_target(&self, line_idx: usize) -> Option<usize> {
-        match self.display_lines.get(line_idx)? {
+        match self.syscall_tab.display_lines.get(line_idx)? {
             DisplayLine::ArgumentLine {
                 entry_idx, arg_idx, ..
             } => self
@@ -803,7 +858,7 @@ impl App {
     /// glyphs. The jumpable line types all render the plain (non-header) prefix followed by their
     /// text, so this marks where the clickable/underlined text begins.
     fn line_prefix_width(&self, line_idx: usize) -> Option<usize> {
-        let prefix = match self.display_lines.get(line_idx)? {
+        let prefix = match self.syscall_tab.display_lines.get(line_idx)? {
             DisplayLine::ArgumentLine { tree_prefix, .. }
             | DisplayLine::ReturnValue { tree_prefix, .. }
             | DisplayLine::EntryReference { tree_prefix, .. } => tree_prefix,
@@ -834,7 +889,7 @@ impl App {
             self.with_files_tab(|tab, ctx| tab.handle_key(event, ctx));
             return;
         }
-        if self.search_state.active {
+        if self.syscall_tab.search_state.active {
             self.handle_search_event(event);
             return;
         }
@@ -961,10 +1016,10 @@ impl App {
                 self.scroll_page(false, true);
             }
             KeyCode::Home | KeyCode::Char('g') => {
-                self.selected_line = 0;
+                self.syscall_tab.selected_line = 0;
             }
-            KeyCode::End | KeyCode::Char('G') if !self.display_lines.is_empty() => {
-                self.selected_line = self.display_lines.len() - 1;
+            KeyCode::End | KeyCode::Char('G') if !self.syscall_tab.display_lines.is_empty() => {
+                self.syscall_tab.selected_line = self.syscall_tab.display_lines.len() - 1;
             }
 
             // Expand/Collapse
@@ -988,10 +1043,10 @@ impl App {
             KeyCode::Char('/') => {
                 self.start_search();
             }
-            KeyCode::Char('n') if !self.search_state.query.is_empty() => {
+            KeyCode::Char('n') if !self.syscall_tab.search_state.query.is_empty() => {
                 self.search_next();
             }
-            KeyCode::Char('N') if !self.search_state.query.is_empty() => {
+            KeyCode::Char('N') if !self.syscall_tab.search_state.query.is_empty() => {
                 self.search_previous();
             }
 
@@ -1014,8 +1069,10 @@ impl App {
                     return;
                 }
                 // A tab-bar click switches tabs regardless of which list is active.
-                if let Some(&(_, tab)) =
-                    self.tab_hitboxes.iter().find(|(rect, _)| rect.contains(pos))
+                if let Some(&(_, tab)) = self
+                    .tab_hitboxes
+                    .iter()
+                    .find(|(rect, _)| rect.contains(pos))
                 {
                     self.active_tab = tab;
                     return;
@@ -1052,7 +1109,10 @@ impl App {
     /// `(scroll_offset, line_count)` of whichever tab's list is currently drawn.
     fn active_list_metrics(&self) -> (usize, usize) {
         match self.active_tab {
-            Tab::Syscalls => (self.scroll_offset, self.display_lines.len()),
+            Tab::Syscalls => (
+                self.syscall_tab.scroll_offset,
+                self.syscall_tab.display_lines.len(),
+            ),
             Tab::Processes => (
                 self.process_tab.scroll_offset,
                 self.process_tab.display_lines.len(),
@@ -1071,11 +1131,11 @@ impl App {
         const WHEEL_LINES: usize = 3;
         match self.active_tab {
             Tab::Syscalls => {
-                let len = self.display_lines.len();
-                let height = self.last_visible_height;
+                let len = self.syscall_tab.display_lines.len();
+                let height = self.syscall_tab.last_visible_height;
                 scroll_viewport(
-                    &mut self.scroll_offset,
-                    &mut self.selected_line,
+                    &mut self.syscall_tab.scroll_offset,
+                    &mut self.syscall_tab.selected_line,
                     len,
                     height,
                     up,
@@ -1103,12 +1163,10 @@ impl App {
 
         match tab {
             Tab::Syscalls => {
-                self.selected_line = idx;
+                self.syscall_tab.selected_line = idx;
                 // A jumpable row only jumps when the click is on its text glyphs. Other rows
                 // (headers) toggle regardless of column.
-                if self.line_jump_target(idx).is_some()
-                    && !self.click_on_text_glyphs(idx, pos.x)
-                {
+                if self.line_jump_target(idx).is_some() && !self.click_on_text_glyphs(idx, pos.x) {
                     return;
                 }
                 self.toggle_current_line();
@@ -1155,43 +1213,44 @@ impl App {
         let Some(_entry) = self.entries.get(entry_idx) else {
             return;
         };
-        if !self.show_hidden && self.is_entry_hidden(entry_idx) {
-            self.show_hidden = true;
+        if !self.syscall_tab.show_hidden && self.is_entry_hidden(entry_idx) {
+            self.syscall_tab.show_hidden = true;
             self.rebuild_display_lines();
         }
 
         let pos = self
-            .display_lines
+            .syscall_tab.display_lines
             .iter()
             .position(|line| matches!(line, DisplayLine::SyscallHeader { entry_idx: idx, .. } if *idx == entry_idx))
             .or_else(|| {
-                self.display_lines
+                self.syscall_tab.display_lines
                     .iter()
                     .position(|line| line.entry_idx() >= entry_idx)
             });
         if let Some(pos) = pos {
-            self.last_collapsed_position = None;
-            self.last_collapsed_scroll = None;
-            self.selected_line = pos;
+            self.syscall_tab.last_collapsed_position = None;
+            self.syscall_tab.last_collapsed_scroll = None;
+            self.syscall_tab.selected_line = pos;
             // Center the target on screen
-            self.scroll_offset = pos.saturating_sub(self.last_visible_height / 2);
+            self.syscall_tab.scroll_offset =
+                pos.saturating_sub(self.syscall_tab.last_visible_height / 2);
         }
         self.active_tab = Tab::Syscalls;
     }
 
     fn move_up(&mut self) {
-        self.last_collapsed_position = None; // Clear memory on navigation
-        self.last_collapsed_scroll = None;
-        if self.selected_line > 0 {
-            self.selected_line -= 1;
+        self.syscall_tab.last_collapsed_position = None; // Clear memory on navigation
+        self.syscall_tab.last_collapsed_scroll = None;
+        if self.syscall_tab.selected_line > 0 {
+            self.syscall_tab.selected_line -= 1;
         }
     }
 
     fn move_down(&mut self) {
-        self.last_collapsed_position = None; // Clear memory on navigation
-        self.last_collapsed_scroll = None;
-        if self.selected_line + 1 < self.display_lines.len() {
-            self.selected_line += 1;
+        self.syscall_tab.last_collapsed_position = None; // Clear memory on navigation
+        self.syscall_tab.last_collapsed_scroll = None;
+        if self.syscall_tab.selected_line + 1 < self.syscall_tab.display_lines.len() {
+            self.syscall_tab.selected_line += 1;
         }
     }
 
@@ -1199,27 +1258,28 @@ impl App {
     /// entry. If already on the first entry for that PID, do nothing.
     fn move_prev_entry(&mut self) {
         let Some(current_pid) = self
+            .syscall_tab
             .display_lines
-            .get(self.selected_line)
+            .get(self.syscall_tab.selected_line)
             .and_then(|line| self.entries.get(line.entry_idx()).map(|entry| entry.pid))
         else {
             log::error!(
                 "Select line {} is out of bounds or has no corresponding entry",
-                self.selected_line
+                self.syscall_tab.selected_line
             );
             debug_assert!(
                 false,
                 "Selected line {} is invalid during move_prev_entry",
-                self.selected_line
+                self.syscall_tab.selected_line
             );
             return;
         };
 
-        let mut pos = self.selected_line;
+        let mut pos = self.syscall_tab.selected_line;
 
         // find the entry header
         while pos > 0 {
-            if let Some(line) = self.display_lines.get(pos)
+            if let Some(line) = self.syscall_tab.display_lines.get(pos)
                 && let DisplayLine::SyscallHeader { .. } = line
             {
                 break;
@@ -1230,14 +1290,14 @@ impl App {
         pos = pos.saturating_sub(1);
 
         while pos > 0 {
-            if let Some(line) = self.display_lines.get(pos)
+            if let Some(line) = self.syscall_tab.display_lines.get(pos)
                 && let DisplayLine::SyscallHeader { .. } = line
                 && let Some(entry) = self.entries.get(line.entry_idx())
                 && entry.pid == current_pid
             {
-                self.last_collapsed_position = None;
-                self.last_collapsed_scroll = None;
-                self.selected_line = pos;
+                self.syscall_tab.last_collapsed_position = None;
+                self.syscall_tab.last_collapsed_scroll = None;
+                self.syscall_tab.selected_line = pos;
                 return;
             }
             pos -= 1;
@@ -1248,27 +1308,28 @@ impl App {
     /// entry. If already on the last entry for that PID, do nothing.
     fn move_next_entry(&mut self) {
         let Some(current_pid) = self
+            .syscall_tab
             .display_lines
-            .get(self.selected_line)
+            .get(self.syscall_tab.selected_line)
             .and_then(|line| self.entries.get(line.entry_idx()).map(|entry| entry.pid))
         else {
             log::error!(
                 "Select line {} is out of bounds or has no corresponding entry",
-                self.selected_line
+                self.syscall_tab.selected_line
             );
             debug_assert!(
                 false,
                 "Selected line {} is invalid during move_next_entry",
-                self.selected_line
+                self.syscall_tab.selected_line
             );
             return;
         };
 
-        let mut pos = self.selected_line;
+        let mut pos = self.syscall_tab.selected_line;
 
         // find the entry header
         while pos > 0 {
-            if let Some(line) = self.display_lines.get(pos)
+            if let Some(line) = self.syscall_tab.display_lines.get(pos)
                 && let DisplayLine::SyscallHeader { .. } = line
             {
                 break;
@@ -1278,15 +1339,15 @@ impl App {
 
         pos += 1;
 
-        while pos < self.display_lines.len() {
-            if let Some(line) = self.display_lines.get(pos)
+        while pos < self.syscall_tab.display_lines.len() {
+            if let Some(line) = self.syscall_tab.display_lines.get(pos)
                 && let DisplayLine::SyscallHeader { .. } = line
                 && let Some(entry) = self.entries.get(line.entry_idx())
                 && entry.pid == current_pid
             {
-                self.last_collapsed_position = None;
-                self.last_collapsed_scroll = None;
-                self.selected_line = pos;
+                self.syscall_tab.last_collapsed_position = None;
+                self.syscall_tab.last_collapsed_scroll = None;
+                self.syscall_tab.selected_line = pos;
                 return;
             }
             pos = pos.saturating_add(1);
@@ -1294,54 +1355,60 @@ impl App {
     }
 
     fn scroll_page(&mut self, up: bool, half: bool) {
-        if self.display_lines.is_empty() {
+        if self.syscall_tab.display_lines.is_empty() {
             return;
         }
 
         // Calculate scroll amount
         let page_size = if half {
-            self.last_visible_height / 2
+            self.syscall_tab.last_visible_height / 2
         } else {
-            self.last_visible_height
+            self.syscall_tab.last_visible_height
         };
 
         if up {
             // Scroll up
-            let scroll_amount = page_size.min(self.scroll_offset);
-            self.scroll_offset = self.scroll_offset.saturating_sub(scroll_amount);
-            self.selected_line = self.selected_line.saturating_sub(scroll_amount);
+            let scroll_amount = page_size.min(self.syscall_tab.scroll_offset);
+            self.syscall_tab.scroll_offset =
+                self.syscall_tab.scroll_offset.saturating_sub(scroll_amount);
+            self.syscall_tab.selected_line =
+                self.syscall_tab.selected_line.saturating_sub(scroll_amount);
         } else {
             // Scroll down
             let max_scroll = self
+                .syscall_tab
                 .display_lines
                 .len()
-                .saturating_sub(self.last_visible_height);
-            let scroll_amount = page_size.min(max_scroll.saturating_sub(self.scroll_offset));
-            self.scroll_offset = (self.scroll_offset + scroll_amount).min(max_scroll);
-            self.selected_line = (self.selected_line + scroll_amount)
-                .min(self.display_lines.len().saturating_sub(1));
+                .saturating_sub(self.syscall_tab.last_visible_height);
+            let scroll_amount =
+                page_size.min(max_scroll.saturating_sub(self.syscall_tab.scroll_offset));
+            self.syscall_tab.scroll_offset =
+                (self.syscall_tab.scroll_offset + scroll_amount).min(max_scroll);
+            self.syscall_tab.selected_line = (self.syscall_tab.selected_line + scroll_amount)
+                .min(self.syscall_tab.display_lines.len().saturating_sub(1));
         }
 
         // Try to maintain cursor position on screen
         // Clamp selected_line to visible range
-        let min_visible = self.scroll_offset;
-        let max_visible = (self.scroll_offset + self.last_visible_height)
-            .min(self.display_lines.len())
+        let min_visible = self.syscall_tab.scroll_offset;
+        let max_visible = (self.syscall_tab.scroll_offset + self.syscall_tab.last_visible_height)
+            .min(self.syscall_tab.display_lines.len())
             .saturating_sub(1);
 
-        if self.selected_line < min_visible {
-            self.selected_line = min_visible;
-        } else if self.selected_line > max_visible {
-            self.selected_line = max_visible;
+        if self.syscall_tab.selected_line < min_visible {
+            self.syscall_tab.selected_line = min_visible;
+        } else if self.syscall_tab.selected_line > max_visible {
+            self.syscall_tab.selected_line = max_visible;
         }
     }
 
     fn adjust_scroll_after_expansion(&mut self, header_line: usize) {
         // Find the last line of the expanded item
-        let entry_idx = self.display_lines[header_line].entry_idx();
+        let entry_idx = self.syscall_tab.display_lines[header_line].entry_idx();
 
         // Find the last line that belongs to this entry
         let last_line = self
+            .syscall_tab
             .display_lines
             .iter()
             .enumerate()
@@ -1351,31 +1418,32 @@ impl App {
             .unwrap_or(header_line);
 
         // Check if last_line is below the bottom of the screen
-        let visible_bottom = self.scroll_offset + self.last_visible_height;
+        let visible_bottom = self.syscall_tab.scroll_offset + self.syscall_tab.last_visible_height;
 
         if last_line + 1 > visible_bottom {
             // Need to scroll down to show the entire expanded item
 
             // Calculate how much we need to scroll to show last_line with 2-line gap
             let desired_bottom = last_line + 3; // last_line + 2 gap lines + 1 for indexing
-            let needed_scroll = desired_bottom.saturating_sub(self.last_visible_height);
+            let needed_scroll = desired_bottom.saturating_sub(self.syscall_tab.last_visible_height);
 
             // But don't scroll so far that header_line goes above 2 lines from top
             let max_scroll = header_line.saturating_sub(2);
 
             // Also respect the maximum possible scroll
             let max_possible_scroll = self
+                .syscall_tab
                 .display_lines
                 .len()
-                .saturating_sub(self.last_visible_height);
+                .saturating_sub(self.syscall_tab.last_visible_height);
 
             // Use the minimum of all constraints
-            self.scroll_offset = needed_scroll.min(max_scroll).min(max_possible_scroll);
+            self.syscall_tab.scroll_offset = needed_scroll.min(max_scroll).min(max_possible_scroll);
         }
     }
 
     fn toggle_current_line(&mut self) {
-        if self.selected_line >= self.display_lines.len() {
+        if self.syscall_tab.selected_line >= self.syscall_tab.display_lines.len() {
             return;
         }
 
@@ -1387,7 +1455,7 @@ impl App {
 
         // An unfinished/resumed reference jumps to the other half of the split syscall
         if let DisplayLine::EntryReference { entry_idx, .. } =
-            &self.display_lines[self.selected_line]
+            &self.syscall_tab.display_lines[self.syscall_tab.selected_line]
         {
             let entry = &self.entries[*entry_idx];
             if let Some(linked_idx) = entry.unfinished_entry_idx.or(entry.resumed_entry_idx) {
@@ -1396,32 +1464,32 @@ impl App {
             return;
         }
 
-        match &self.display_lines[self.selected_line] {
+        match &self.syscall_tab.display_lines[self.syscall_tab.selected_line] {
             DisplayLine::SyscallHeader { entry_idx, .. } => {
                 // Toggle syscall expansion
                 let idx = *entry_idx;
-                if self.expanded_items.contains(&idx) {
+                if self.syscall_tab.expanded_items.contains(&idx) {
                     log::debug!("Collapsing syscall {}", idx);
-                    self.expanded_items.remove(&idx);
-                    self.expanded_backtraces.remove(&idx);
+                    self.syscall_tab.expanded_items.remove(&idx);
+                    self.syscall_tab.expanded_backtraces.remove(&idx);
                 } else {
                     // Save scroll position before expanding
                     log::debug!(
                         "Expanding syscall {}, saving scroll_offset={}",
                         idx,
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
-                    self.last_collapsed_scroll = Some(self.scroll_offset);
-                    let header_line = self.selected_line;
+                    self.syscall_tab.last_collapsed_scroll = Some(self.syscall_tab.scroll_offset);
+                    let header_line = self.syscall_tab.selected_line;
 
-                    self.expanded_items.insert(idx);
+                    self.syscall_tab.expanded_items.insert(idx);
                     self.rebuild_display_lines();
 
                     // Adjust scroll to show entire expanded item
                     self.adjust_scroll_after_expansion(header_line);
                     log::debug!(
                         "After expansion adjustment, scroll_offset={}",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
                     return;
                 }
@@ -1430,20 +1498,20 @@ impl App {
             DisplayLine::BacktraceHeader { entry_idx, .. } => {
                 // Toggle backtrace expansion
                 let idx = *entry_idx;
-                if self.expanded_backtraces.contains(&idx) {
+                if self.syscall_tab.expanded_backtraces.contains(&idx) {
                     log::debug!("Collapsing backtrace {}", idx);
-                    self.expanded_backtraces.remove(&idx);
+                    self.syscall_tab.expanded_backtraces.remove(&idx);
                 } else {
                     // Save scroll position before expanding
                     log::debug!(
                         "Expanding backtrace {}, saving scroll_offset={}",
                         idx,
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
-                    self.last_collapsed_scroll = Some(self.scroll_offset);
-                    let header_line = self.selected_line;
+                    self.syscall_tab.last_collapsed_scroll = Some(self.syscall_tab.scroll_offset);
+                    let header_line = self.syscall_tab.selected_line;
 
-                    self.expanded_backtraces.insert(idx);
+                    self.syscall_tab.expanded_backtraces.insert(idx);
                     // Resolve on-demand
                     if let Some(entry) = self.entries.get_mut(idx)
                         && !entry.backtrace.is_empty()
@@ -1456,7 +1524,7 @@ impl App {
                     self.adjust_scroll_after_expansion(header_line);
                     log::debug!(
                         "After expansion adjustment, scroll_offset={}",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
                     return;
                 }
@@ -1465,27 +1533,27 @@ impl App {
             DisplayLine::ArgumentsHeader { entry_idx, .. } => {
                 // Toggle arguments expansion
                 let idx = *entry_idx;
-                if self.expanded_arguments.contains(&idx) {
+                if self.syscall_tab.expanded_arguments.contains(&idx) {
                     log::debug!("Collapsing arguments {}", idx);
-                    self.expanded_arguments.remove(&idx);
+                    self.syscall_tab.expanded_arguments.remove(&idx);
                 } else {
                     // Save scroll position before expanding
                     log::debug!(
                         "Expanding arguments {}, saving scroll_offset={}",
                         idx,
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
-                    self.last_collapsed_scroll = Some(self.scroll_offset);
-                    let header_line = self.selected_line;
+                    self.syscall_tab.last_collapsed_scroll = Some(self.syscall_tab.scroll_offset);
+                    let header_line = self.syscall_tab.selected_line;
 
-                    self.expanded_arguments.insert(idx);
+                    self.syscall_tab.expanded_arguments.insert(idx);
                     self.rebuild_display_lines();
 
                     // Adjust scroll to show entire expanded item
                     self.adjust_scroll_after_expansion(header_line);
                     log::debug!(
                         "After expansion adjustment, scroll_offset={}",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
                     return;
                 }
@@ -1514,42 +1582,42 @@ impl App {
     }
 
     fn expand_current(&mut self) {
-        if self.selected_line >= self.display_lines.len() {
+        if self.syscall_tab.selected_line >= self.syscall_tab.display_lines.len() {
             return;
         }
 
-        let saved_position = self.last_collapsed_position;
+        let saved_position = self.syscall_tab.last_collapsed_position;
 
         log::debug!(
             "expand_current: selected_line={}, saved_position={:?}",
-            self.selected_line,
+            self.syscall_tab.selected_line,
             saved_position
         );
 
-        match &self.display_lines[self.selected_line] {
+        match &self.syscall_tab.display_lines[self.syscall_tab.selected_line] {
             DisplayLine::SyscallHeader { entry_idx, .. } => {
                 // Expand syscall if not already expanded
                 let idx = *entry_idx;
-                if !self.expanded_items.contains(&idx) {
+                if !self.syscall_tab.expanded_items.contains(&idx) {
                     log::debug!("Expanding syscall {}", idx);
-                    let header_line = self.selected_line;
+                    let header_line = self.syscall_tab.selected_line;
 
                     // Save current scroll for future collapse (always save before expanding)
                     log::debug!(
                         "Saving scroll_offset={} for future collapse",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
-                    self.last_collapsed_scroll = Some(self.scroll_offset);
+                    self.syscall_tab.last_collapsed_scroll = Some(self.syscall_tab.scroll_offset);
 
-                    self.expanded_items.insert(idx);
+                    self.syscall_tab.expanded_items.insert(idx);
                     self.rebuild_display_lines();
 
                     // Restore cursor position if we just collapsed this
                     if let Some(saved_line) = saved_position
-                        && saved_line < self.display_lines.len()
+                        && saved_line < self.syscall_tab.display_lines.len()
                     {
                         log::debug!("Restoring cursor position to {}", saved_line);
-                        self.selected_line = saved_line;
+                        self.syscall_tab.selected_line = saved_line;
                     }
 
                     // Always adjust scroll to show full list when expanding
@@ -1557,33 +1625,33 @@ impl App {
                     self.adjust_scroll_after_expansion(header_line);
                     log::debug!(
                         "After expand_current (syscall), scroll_offset={}",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
                 }
             }
             DisplayLine::ArgumentsHeader { entry_idx, .. } => {
                 // Expand arguments if not already expanded
                 let idx = *entry_idx;
-                if !self.expanded_arguments.contains(&idx) {
+                if !self.syscall_tab.expanded_arguments.contains(&idx) {
                     log::debug!("Expanding arguments {}", idx);
-                    let header_line = self.selected_line;
+                    let header_line = self.syscall_tab.selected_line;
 
                     // Save current scroll for future collapse (always save before expanding)
                     log::debug!(
                         "Saving scroll_offset={} for future collapse",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
-                    self.last_collapsed_scroll = Some(self.scroll_offset);
+                    self.syscall_tab.last_collapsed_scroll = Some(self.syscall_tab.scroll_offset);
 
-                    self.expanded_arguments.insert(idx);
+                    self.syscall_tab.expanded_arguments.insert(idx);
                     self.rebuild_display_lines();
 
                     // Restore cursor position if we just collapsed this
                     if let Some(saved_line) = saved_position
-                        && saved_line < self.display_lines.len()
+                        && saved_line < self.syscall_tab.display_lines.len()
                     {
                         log::debug!("Restoring cursor position to {}", saved_line);
-                        self.selected_line = saved_line;
+                        self.syscall_tab.selected_line = saved_line;
                     }
 
                     // Always adjust scroll to show full list when expanding
@@ -1591,25 +1659,25 @@ impl App {
                     self.adjust_scroll_after_expansion(header_line);
                     log::debug!(
                         "After expand_current (arguments), scroll_offset={}",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
                 }
             }
             DisplayLine::BacktraceHeader { entry_idx, .. } => {
                 // Expand backtrace if not already expanded
                 let idx = *entry_idx;
-                if !self.expanded_backtraces.contains(&idx) {
+                if !self.syscall_tab.expanded_backtraces.contains(&idx) {
                     log::debug!("Expanding backtrace {}", idx);
-                    let header_line = self.selected_line;
+                    let header_line = self.syscall_tab.selected_line;
 
                     // Save current scroll for future collapse (always save before expanding)
                     log::debug!(
                         "Saving scroll_offset={} for future collapse",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
-                    self.last_collapsed_scroll = Some(self.scroll_offset);
+                    self.syscall_tab.last_collapsed_scroll = Some(self.syscall_tab.scroll_offset);
 
-                    self.expanded_backtraces.insert(idx);
+                    self.syscall_tab.expanded_backtraces.insert(idx);
                     // Resolve on-demand
                     if let Some(entry) = self.entries.get_mut(idx)
                         && !entry.backtrace.is_empty()
@@ -1620,10 +1688,10 @@ impl App {
 
                     // Restore cursor position if we just collapsed this
                     if let Some(saved_line) = saved_position
-                        && saved_line < self.display_lines.len()
+                        && saved_line < self.syscall_tab.display_lines.len()
                     {
                         log::debug!("Restoring cursor position to {}", saved_line);
-                        self.selected_line = saved_line;
+                        self.syscall_tab.selected_line = saved_line;
                     }
 
                     // Always adjust scroll to show full list when expanding
@@ -1631,7 +1699,7 @@ impl App {
                     self.adjust_scroll_after_expansion(header_line);
                     log::debug!(
                         "After expand_current (backtrace), scroll_offset={}",
-                        self.scroll_offset
+                        self.syscall_tab.scroll_offset
                     );
                 }
             }
@@ -1643,61 +1711,61 @@ impl App {
         // Only clear saved position if we used it (restored cursor)
         if saved_position.is_some() {
             log::debug!("Clearing saved position after restore");
-            self.last_collapsed_position = None;
+            self.syscall_tab.last_collapsed_position = None;
         }
         // Keep last_collapsed_scroll for the next collapse
     }
 
     fn collapse_deepest(&mut self) {
-        if self.selected_line >= self.display_lines.len() {
+        if self.syscall_tab.selected_line >= self.syscall_tab.display_lines.len() {
             return;
         }
 
         log::debug!(
             "collapse_deepest: selected_line={}, scroll_offset={}, last_collapsed_scroll={:?}",
-            self.selected_line,
-            self.scroll_offset,
-            self.last_collapsed_scroll
+            self.syscall_tab.selected_line,
+            self.syscall_tab.scroll_offset,
+            self.syscall_tab.last_collapsed_scroll
         );
 
         // Save current position for potential re-expansion with right arrow
-        let saved_position = Some(self.selected_line);
+        let saved_position = Some(self.syscall_tab.selected_line);
 
         // Get the saved scroll from before expansion (to restore it)
-        let scroll_to_restore = self.last_collapsed_scroll;
+        let scroll_to_restore = self.syscall_tab.last_collapsed_scroll;
 
         // Collapse the deepest surrounding fold based on current line type
-        match &self.display_lines[self.selected_line] {
+        match &self.syscall_tab.display_lines[self.syscall_tab.selected_line] {
             DisplayLine::ArgumentLine { entry_idx, .. } => {
                 // In an argument line -> collapse arguments
                 let idx = *entry_idx;
                 log::debug!("Collapsing arguments {} from ArgumentLine", idx);
-                self.expanded_arguments.remove(&idx);
+                self.syscall_tab.expanded_arguments.remove(&idx);
                 self.rebuild_display_lines();
 
                 // Move cursor to ArgumentsHeader
-                self.selected_line = self.display_lines.iter()
+                self.syscall_tab.selected_line = self.syscall_tab.display_lines.iter()
                     .position(|line| matches!(line, DisplayLine::ArgumentsHeader { entry_idx: i, .. } if *i == idx))
-                    .unwrap_or(self.selected_line);
+                    .unwrap_or(self.syscall_tab.selected_line);
             }
             DisplayLine::BacktraceFrame { entry_idx, .. }
             | DisplayLine::BacktraceResolved { entry_idx, .. } => {
                 // In a backtrace frame -> collapse backtrace
                 let idx = *entry_idx;
-                self.expanded_backtraces.remove(&idx);
+                self.syscall_tab.expanded_backtraces.remove(&idx);
                 self.rebuild_display_lines();
 
                 // Move cursor to BacktraceHeader
-                self.selected_line = self.display_lines.iter()
+                self.syscall_tab.selected_line = self.syscall_tab.display_lines.iter()
                     .position(|line| matches!(line, DisplayLine::BacktraceHeader { entry_idx: i, .. } if *i == idx))
-                    .unwrap_or(self.selected_line);
+                    .unwrap_or(self.syscall_tab.selected_line);
             }
             DisplayLine::ArgumentsHeader { entry_idx, .. } => {
                 // On arguments header -> collapse arguments if expanded, else collapse syscall
                 let idx = *entry_idx;
-                if self.expanded_arguments.contains(&idx) {
+                if self.syscall_tab.expanded_arguments.contains(&idx) {
                     log::debug!("Collapsing arguments {} from ArgumentsHeader", idx);
-                    self.expanded_arguments.remove(&idx);
+                    self.syscall_tab.expanded_arguments.remove(&idx);
                     self.rebuild_display_lines();
                     // Already on header, no need to move
                 } else {
@@ -1706,23 +1774,23 @@ impl App {
                         "Arguments {} already collapsed, collapsing parent syscall",
                         idx
                     );
-                    self.expanded_items.remove(&idx);
-                    self.expanded_arguments.remove(&idx);
-                    self.expanded_backtraces.remove(&idx);
+                    self.syscall_tab.expanded_items.remove(&idx);
+                    self.syscall_tab.expanded_arguments.remove(&idx);
+                    self.syscall_tab.expanded_backtraces.remove(&idx);
                     self.rebuild_display_lines();
 
                     // Move cursor to SyscallHeader
-                    self.selected_line = self.display_lines.iter()
+                    self.syscall_tab.selected_line = self.syscall_tab.display_lines.iter()
                         .position(|line| matches!(line, DisplayLine::SyscallHeader { entry_idx: i, .. } if *i == idx))
-                        .unwrap_or(self.selected_line);
+                        .unwrap_or(self.syscall_tab.selected_line);
                 }
             }
             DisplayLine::BacktraceHeader { entry_idx, .. } => {
                 // On backtrace header -> collapse backtrace if expanded, else collapse syscall
                 let idx = *entry_idx;
-                if self.expanded_backtraces.contains(&idx) {
+                if self.syscall_tab.expanded_backtraces.contains(&idx) {
                     log::debug!("Collapsing backtrace {} from BacktraceHeader", idx);
-                    self.expanded_backtraces.remove(&idx);
+                    self.syscall_tab.expanded_backtraces.remove(&idx);
                     self.rebuild_display_lines();
                     // Already on header, no need to move
                 } else {
@@ -1731,15 +1799,15 @@ impl App {
                         "Backtrace {} already collapsed, collapsing parent syscall",
                         idx
                     );
-                    self.expanded_items.remove(&idx);
-                    self.expanded_arguments.remove(&idx);
-                    self.expanded_backtraces.remove(&idx);
+                    self.syscall_tab.expanded_items.remove(&idx);
+                    self.syscall_tab.expanded_arguments.remove(&idx);
+                    self.syscall_tab.expanded_backtraces.remove(&idx);
                     self.rebuild_display_lines();
 
                     // Move cursor to SyscallHeader
-                    self.selected_line = self.display_lines.iter()
+                    self.syscall_tab.selected_line = self.syscall_tab.display_lines.iter()
                         .position(|line| matches!(line, DisplayLine::SyscallHeader { entry_idx: i, .. } if *i == idx))
-                        .unwrap_or(self.selected_line);
+                        .unwrap_or(self.syscall_tab.selected_line);
                 }
             }
             DisplayLine::SyscallHeader { entry_idx, .. }
@@ -1751,15 +1819,15 @@ impl App {
             | DisplayLine::EntryReference { entry_idx, .. } => {
                 // On syscall header or other top-level items -> collapse entire syscall
                 let idx = *entry_idx;
-                self.expanded_items.remove(&idx);
-                self.expanded_arguments.remove(&idx);
-                self.expanded_backtraces.remove(&idx);
+                self.syscall_tab.expanded_items.remove(&idx);
+                self.syscall_tab.expanded_arguments.remove(&idx);
+                self.syscall_tab.expanded_backtraces.remove(&idx);
                 self.rebuild_display_lines();
 
                 // Move cursor to SyscallHeader
-                self.selected_line = self.display_lines.iter()
+                self.syscall_tab.selected_line = self.syscall_tab.display_lines.iter()
                     .position(|line| matches!(line, DisplayLine::SyscallHeader { entry_idx: i, .. } if *i == idx))
-                    .unwrap_or(self.selected_line);
+                    .unwrap_or(self.syscall_tab.selected_line);
             }
         }
 
@@ -1767,70 +1835,86 @@ impl App {
         if let Some(scroll) = scroll_to_restore {
             log::debug!(
                 "Restoring scroll_offset from {} to {}",
-                self.scroll_offset,
+                self.syscall_tab.scroll_offset,
                 scroll
             );
-            self.scroll_offset = scroll;
+            self.syscall_tab.scroll_offset = scroll;
         } else {
             log::debug!("No saved scroll to restore");
         }
 
         // Save position for potential re-expansion with right arrow
-        self.last_collapsed_position = saved_position;
+        self.syscall_tab.last_collapsed_position = saved_position;
         // Keep the scroll saved for re-expansion (don't change last_collapsed_scroll)
     }
 
     fn expand_all(&mut self) {
         // Remember which entry we're currently on and cursor position on screen
-        let current_entry_idx = if self.selected_line < self.display_lines.len() {
-            Some(self.display_lines[self.selected_line].entry_idx())
-        } else {
-            None
-        };
-        let cursor_screen_pos = self.selected_line.saturating_sub(self.scroll_offset);
+        let current_entry_idx =
+            if self.syscall_tab.selected_line < self.syscall_tab.display_lines.len() {
+                Some(self.syscall_tab.display_lines[self.syscall_tab.selected_line].entry_idx())
+            } else {
+                None
+            };
+        let cursor_screen_pos = self
+            .syscall_tab
+            .selected_line
+            .saturating_sub(self.syscall_tab.scroll_offset);
 
         for i in 0..self.entries.len() {
-            self.expanded_items.insert(i);
+            self.syscall_tab.expanded_items.insert(i);
         }
         self.rebuild_display_lines();
 
         // Restore cursor to the same entry
         if let Some(entry_idx) = current_entry_idx {
-            self.selected_line = self
+            self.syscall_tab.selected_line = self
+                .syscall_tab
                 .display_lines
                 .iter()
                 .position(|line| line.entry_idx() == entry_idx)
                 .unwrap_or(0);
 
             // Restore cursor screen position
-            self.scroll_offset = self.selected_line.saturating_sub(cursor_screen_pos);
+            self.syscall_tab.scroll_offset = self
+                .syscall_tab
+                .selected_line
+                .saturating_sub(cursor_screen_pos);
         }
     }
 
     fn collapse_all(&mut self) {
         // Remember which entry we're currently on and cursor position on screen
-        let current_entry_idx = if self.selected_line < self.display_lines.len() {
-            Some(self.display_lines[self.selected_line].entry_idx())
-        } else {
-            None
-        };
-        let cursor_screen_pos = self.selected_line.saturating_sub(self.scroll_offset);
+        let current_entry_idx =
+            if self.syscall_tab.selected_line < self.syscall_tab.display_lines.len() {
+                Some(self.syscall_tab.display_lines[self.syscall_tab.selected_line].entry_idx())
+            } else {
+                None
+            };
+        let cursor_screen_pos = self
+            .syscall_tab
+            .selected_line
+            .saturating_sub(self.syscall_tab.scroll_offset);
 
-        self.expanded_items.clear();
-        self.expanded_arguments.clear();
-        self.expanded_backtraces.clear();
+        self.syscall_tab.expanded_items.clear();
+        self.syscall_tab.expanded_arguments.clear();
+        self.syscall_tab.expanded_backtraces.clear();
         self.rebuild_display_lines();
 
         // Restore cursor to the same entry (should be header line)
         if let Some(entry_idx) = current_entry_idx {
-            self.selected_line = self
+            self.syscall_tab.selected_line = self
+                .syscall_tab
                 .display_lines
                 .iter()
                 .position(|line| line.entry_idx() == entry_idx)
                 .unwrap_or(0);
 
             // Restore cursor screen position
-            self.scroll_offset = self.selected_line.saturating_sub(cursor_screen_pos);
+            self.syscall_tab.scroll_offset = self
+                .syscall_tab
+                .selected_line
+                .saturating_sub(cursor_screen_pos);
         }
     }
 
@@ -1904,11 +1988,11 @@ impl App {
 
     /// Toggle the visibility of the selected entry's syscall name or process
     pub fn toggle_current_visibility(&mut self, target: HideTarget) {
-        if self.selected_line >= self.display_lines.len() {
+        if self.syscall_tab.selected_line >= self.syscall_tab.display_lines.len() {
             return;
         }
 
-        let entry_idx = self.display_lines[self.selected_line].entry_idx();
+        let entry_idx = self.syscall_tab.display_lines[self.syscall_tab.selected_line].entry_idx();
         let entry = &self.entries[entry_idx];
         let was_hiding = match target {
             HideTarget::Syscall => !self.hidden_syscalls.contains(&entry.syscall_name),
@@ -1916,7 +2000,10 @@ impl App {
         };
 
         // Save screen position (0 = top of screen, increases downward)
-        let screen_position = self.selected_line.saturating_sub(self.scroll_offset);
+        let screen_position = self
+            .syscall_tab
+            .selected_line
+            .saturating_sub(self.syscall_tab.scroll_offset);
 
         // Toggle visibility
         match target {
@@ -1932,71 +2019,80 @@ impl App {
 
         // If we're showing hidden items (ghost mode), the item is still visible
         // Just keep cursor on it
-        if self.show_hidden
+        if self.syscall_tab.show_hidden
             && let Some(new_line) = self
+                .syscall_tab
                 .display_lines
                 .iter()
                 .position(|line| line.entry_idx() == entry_idx)
         {
-            self.selected_line = new_line;
-            self.scroll_offset = new_line.saturating_sub(screen_position);
+            self.syscall_tab.selected_line = new_line;
+            self.syscall_tab.scroll_offset = new_line.saturating_sub(screen_position);
             return;
         }
 
         // If we just hid an item (and not in ghost mode), find next visible item
-        if was_hiding && !self.show_hidden {
+        if was_hiding && !self.syscall_tab.show_hidden {
             // Try to find next non-hidden line starting from next entry
             let next_line = self.find_next_visible_line_after(entry_idx);
 
             if let Some(line) = next_line {
-                self.selected_line = line;
+                self.syscall_tab.selected_line = line;
             } else {
                 // No visible line after, try from beginning
-                self.selected_line = self.find_first_visible_line().unwrap_or(0);
+                self.syscall_tab.selected_line = self.find_first_visible_line().unwrap_or(0);
             }
 
             // Preserve screen position: adjust scroll to keep cursor at same vertical position
-            self.scroll_offset = self.selected_line.saturating_sub(screen_position);
+            self.syscall_tab.scroll_offset = self
+                .syscall_tab
+                .selected_line
+                .saturating_sub(screen_position);
 
             // Clamp scroll_offset to valid range
             let max_scroll = self
+                .syscall_tab
                 .display_lines
                 .len()
-                .saturating_sub(self.last_visible_height);
-            self.scroll_offset = self.scroll_offset.min(max_scroll);
+                .saturating_sub(self.syscall_tab.last_visible_height);
+            self.syscall_tab.scroll_offset = self.syscall_tab.scroll_offset.min(max_scroll);
         } else {
             // Just unhid something, keep cursor clamped
-            if self.selected_line >= self.display_lines.len() && !self.display_lines.is_empty() {
-                self.selected_line = self.display_lines.len() - 1;
+            if self.syscall_tab.selected_line >= self.syscall_tab.display_lines.len()
+                && !self.syscall_tab.display_lines.is_empty()
+            {
+                self.syscall_tab.selected_line = self.syscall_tab.display_lines.len() - 1;
             }
         }
     }
 
     fn find_next_visible_line_after(&self, entry_idx: usize) -> Option<usize> {
         // Find the first display line after entry_idx that belongs to a non-hidden entry
-        self.display_lines
+        self.syscall_tab
+            .display_lines
             .iter()
             .enumerate()
             .find(|(_, line)| {
                 let idx = line.entry_idx();
-                idx > entry_idx && (self.show_hidden || !self.is_entry_hidden(idx))
+                idx > entry_idx && (self.syscall_tab.show_hidden || !self.is_entry_hidden(idx))
             })
             .map(|(i, _)| i)
     }
 
     fn find_first_visible_line(&self) -> Option<usize> {
-        self.display_lines
+        self.syscall_tab
+            .display_lines
             .iter()
             .enumerate()
             .find(|(_, line)| {
                 let idx = line.entry_idx();
-                self.show_hidden || !self.is_entry_hidden(idx)
+                self.syscall_tab.show_hidden || !self.is_entry_hidden(idx)
             })
             .map(|(i, _)| i)
     }
 
     pub fn toggle_show_hidden(&mut self) {
-        self.show_hidden = !self.show_hidden;
+        self.syscall_tab.show_hidden = !self.syscall_tab.show_hidden;
         self.rebuild_display_lines();
     }
 
@@ -2124,7 +2220,7 @@ impl App {
 
         // Get visible height for scroll calculations (estimate based on typical modal size)
         // The modal takes 70% of screen height, minus 2 for borders
-        let visible_height = (self.last_visible_height * 70 / 100).saturating_sub(2);
+        let visible_height = (self.syscall_tab.last_visible_height * 70 / 100).saturating_sub(2);
 
         match event.code {
             KeyCode::Char('/') => {
@@ -2242,12 +2338,12 @@ impl App {
 
     // Search methods
     pub fn start_search(&mut self) {
-        self.search_state.active = true;
-        self.search_state.original_position = self.selected_line;
-        self.search_state.original_scroll = self.scroll_offset;
-        self.search_state.query.clear();
-        self.search_state.matches.clear();
-        self.search_state.current_match_idx = 0;
+        self.syscall_tab.search_state.active = true;
+        self.syscall_tab.search_state.original_position = self.syscall_tab.selected_line;
+        self.syscall_tab.search_state.original_scroll = self.syscall_tab.scroll_offset;
+        self.syscall_tab.search_state.query.clear();
+        self.syscall_tab.search_state.matches.clear();
+        self.syscall_tab.search_state.current_match_idx = 0;
     }
 
     pub fn start_modal_search(&mut self) {
@@ -2373,13 +2469,13 @@ impl App {
     fn update_search_matches_internal(&mut self, move_cursor: bool) {
         log::debug!(
             "Updating search matches for query '{}'",
-            self.search_state.query
+            self.syscall_tab.search_state.query
         );
-        self.search_state.matches.clear();
+        self.syscall_tab.search_state.matches.clear();
 
-        if self.search_state.query.is_empty() {
+        if self.syscall_tab.search_state.query.is_empty() {
             // Clear search match flags
-            for line in &mut self.display_lines {
+            for line in &mut self.syscall_tab.display_lines {
                 match line {
                     DisplayLine::SyscallHeader {
                         is_search_match, ..
@@ -2422,11 +2518,11 @@ impl App {
             return;
         }
 
-        let query_lower = self.search_state.query.to_lowercase();
+        let query_lower = self.syscall_tab.search_state.query.to_lowercase();
 
         // First pass: collect match information
         let mut matches_and_texts: Vec<(usize, bool)> = Vec::new();
-        for (idx, line) in self.display_lines.iter().enumerate() {
+        for (idx, line) in self.syscall_tab.display_lines.iter().enumerate() {
             let text = self.get_line_text(line);
             let is_match = text.to_lowercase().contains(&query_lower);
             matches_and_texts.push((idx, is_match));
@@ -2434,7 +2530,7 @@ impl App {
 
         // Second pass: mark matches
         for (idx, is_match) in matches_and_texts {
-            match &mut self.display_lines[idx] {
+            match &mut self.syscall_tab.display_lines[idx] {
                 DisplayLine::SyscallHeader {
                     is_search_match, ..
                 } => *is_search_match = is_match,
@@ -2474,111 +2570,123 @@ impl App {
             }
 
             if is_match {
-                self.search_state.matches.push(idx);
+                self.syscall_tab.search_state.matches.push(idx);
             }
         }
 
         // Update current_match_idx to point to nearest match
-        if !self.search_state.matches.is_empty() {
+        if !self.syscall_tab.search_state.matches.is_empty() {
             // Find first match at or after current position
             let match_idx = self
+                .syscall_tab
                 .search_state
                 .matches
                 .iter()
-                .position(|&idx| idx >= self.selected_line)
+                .position(|&idx| idx >= self.syscall_tab.selected_line)
                 .unwrap_or(0); // Wrap to first if no match after cursor
 
-            self.search_state.current_match_idx = match_idx;
+            self.syscall_tab.search_state.current_match_idx = match_idx;
 
             if move_cursor {
                 log::debug!(
                     "Moving cursor to first match at line {}",
-                    self.search_state.matches[match_idx]
+                    self.syscall_tab.search_state.matches[match_idx]
                 );
-                self.selected_line = self.search_state.matches[match_idx];
+                self.syscall_tab.selected_line = self.syscall_tab.search_state.matches[match_idx];
                 self.ensure_visible();
             }
         }
     }
 
     pub fn search_next(&mut self) {
-        if self.search_state.matches.is_empty() {
+        if self.syscall_tab.search_state.matches.is_empty() {
             return;
         }
 
         // Find first match AFTER current cursor position
         let next_match = self
+            .syscall_tab
             .search_state
             .matches
             .iter()
-            .position(|&idx| idx > self.selected_line);
+            .position(|&idx| idx > self.syscall_tab.selected_line);
 
         if let Some(match_idx) = next_match {
             // Found a match after cursor
-            self.search_state.current_match_idx = match_idx;
+            self.syscall_tab.search_state.current_match_idx = match_idx;
         } else {
             // Wrap to first match
-            self.search_state.current_match_idx = 0;
+            self.syscall_tab.search_state.current_match_idx = 0;
         }
 
-        let match_line = self.search_state.matches[self.search_state.current_match_idx];
-        self.selected_line = match_line;
+        let match_line =
+            self.syscall_tab.search_state.matches[self.syscall_tab.search_state.current_match_idx];
+        self.syscall_tab.selected_line = match_line;
         self.ensure_visible();
     }
 
     pub fn search_previous(&mut self) {
-        if self.search_state.matches.is_empty() {
+        if self.syscall_tab.search_state.matches.is_empty() {
             return;
         }
 
         // Find last match BEFORE current cursor position
         let prev_match = self
+            .syscall_tab
             .search_state
             .matches
             .iter()
-            .rposition(|&idx| idx < self.selected_line);
+            .rposition(|&idx| idx < self.syscall_tab.selected_line);
 
         if let Some(match_idx) = prev_match {
             // Found a match before cursor
-            self.search_state.current_match_idx = match_idx;
+            self.syscall_tab.search_state.current_match_idx = match_idx;
         } else {
             // Wrap to last match
-            self.search_state.current_match_idx = self.search_state.matches.len() - 1;
+            self.syscall_tab.search_state.current_match_idx =
+                self.syscall_tab.search_state.matches.len() - 1;
         }
 
-        let match_line = self.search_state.matches[self.search_state.current_match_idx];
-        self.selected_line = match_line;
+        let match_line =
+            self.syscall_tab.search_state.matches[self.syscall_tab.search_state.current_match_idx];
+        self.syscall_tab.selected_line = match_line;
         self.ensure_visible();
     }
 
     fn ensure_visible(&mut self) {
-        if self.selected_line < self.scroll_offset {
-            self.scroll_offset = self.selected_line;
-        } else if self.selected_line >= self.scroll_offset + self.last_visible_height {
-            self.scroll_offset = self.selected_line.saturating_sub(self.last_visible_height) + 1;
+        if self.syscall_tab.selected_line < self.syscall_tab.scroll_offset {
+            self.syscall_tab.scroll_offset = self.syscall_tab.selected_line;
+        } else if self.syscall_tab.selected_line
+            >= self.syscall_tab.scroll_offset + self.syscall_tab.last_visible_height
+        {
+            self.syscall_tab.scroll_offset = self
+                .syscall_tab
+                .selected_line
+                .saturating_sub(self.syscall_tab.last_visible_height)
+                + 1;
         }
     }
 
     pub fn handle_search_event(&mut self, event: KeyEvent) {
         match event.code {
             KeyCode::Char(c) if !event.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.search_state.query.push(c);
+                self.syscall_tab.search_state.query.push(c);
                 self.update_search_matches();
             }
             KeyCode::Backspace => {
-                self.search_state.query.pop();
+                self.syscall_tab.search_state.query.pop();
                 self.update_search_matches();
             }
             KeyCode::Enter => {
                 // Accept search, stay at current position
-                self.search_state.active = false;
+                self.syscall_tab.search_state.active = false;
             }
             KeyCode::Esc => {
                 // Cancel search, return to original position
-                self.selected_line = self.search_state.original_position;
-                self.scroll_offset = self.search_state.original_scroll;
-                self.search_state.active = false;
-                self.search_state.query.clear();
+                self.syscall_tab.selected_line = self.syscall_tab.search_state.original_position;
+                self.syscall_tab.scroll_offset = self.syscall_tab.search_state.original_scroll;
+                self.syscall_tab.search_state.active = false;
+                self.syscall_tab.search_state.query.clear();
                 self.update_search_matches(); // Clear highlights
             }
             KeyCode::Char('n') if event.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2707,7 +2815,7 @@ impl App {
     }
 
     fn ensure_modal_visible(&mut self) {
-        let visible_height = (self.last_visible_height * 70 / 100).saturating_sub(2);
+        let visible_height = (self.syscall_tab.last_visible_height * 70 / 100).saturating_sub(2);
 
         if self.filter_modal_state.selected_index < self.filter_modal_state.scroll_offset {
             self.filter_modal_state.scroll_offset = self.filter_modal_state.selected_index;
@@ -2802,7 +2910,8 @@ mod tests {
     }
 
     fn visible_pids(app: &App) -> Vec<u32> {
-        app.display_lines
+        app.syscall_tab
+            .display_lines
             .iter()
             .map(|line| app.entries[line.entry_idx()].pid)
             .collect()
@@ -2819,11 +2928,11 @@ mod tests {
     #[test]
     fn test_hide_process_from_syscalls_tab() {
         let mut app = app(TRACE);
-        app.selected_line = 2; // getpid of PID 2
+        app.syscall_tab.selected_line = 2; // getpid of PID 2
         key(&mut app, KeyCode::Char('p'));
 
         assert_eq!(visible_pids(&app), vec![1, 1, 1]);
-        assert_eq!(app.selected_line, 2); // moved to the next visible entry
+        assert_eq!(app.syscall_tab.selected_line, 2); // moved to the next visible entry
         assert!(app.hidden_pids.contains(&2));
 
         // Ghost mode shows it again
@@ -2835,11 +2944,14 @@ mod tests {
     fn test_jump_to_hidden_process_turns_on_ghost_mode() {
         let mut app = app(TRACE);
         app.set_pid_hidden(2, true);
-        assert!(!app.show_hidden);
+        assert!(!app.syscall_tab.show_hidden);
 
         app.jump_to_entry(3);
-        assert!(app.show_hidden);
-        assert_eq!(app.display_lines[app.selected_line].entry_idx(), 3);
+        assert!(app.syscall_tab.show_hidden);
+        assert_eq!(
+            app.syscall_tab.display_lines[app.syscall_tab.selected_line].entry_idx(),
+            3
+        );
     }
 
     #[test]
@@ -2888,7 +3000,8 @@ mod tests {
 
     /// Entry indices still visible in the Syscalls tab
     fn visible_entry_idxs(app: &App) -> Vec<usize> {
-        app.display_lines
+        app.syscall_tab
+            .display_lines
             .iter()
             .filter_map(|line| match line {
                 DisplayLine::SyscallHeader { entry_idx, .. } => Some(*entry_idx),
@@ -2906,12 +3019,12 @@ mod tests {
         assert_eq!(visible_entry_idxs(&app), vec![3, 4]);
 
         // Ghost mode brings the hidden entries back
-        app.show_hidden = true;
+        app.syscall_tab.show_hidden = true;
         app.rebuild_display_lines();
         assert_eq!(visible_entry_idxs(&app), vec![0, 1, 2, 3, 4]);
 
         // Showing the resource again restores it
-        app.show_hidden = false;
+        app.syscall_tab.show_hidden = false;
         app.set_resource_hidden(0, false);
         assert_eq!(visible_entry_idxs(&app), vec![0, 1, 2, 3, 4]);
     }
@@ -3042,30 +3155,33 @@ mod tests {
     fn single_click_selects_and_activates_a_header() {
         let mut app = app(TRACE);
         with_full_list_area(&mut app);
-        let entry_idx = app.display_lines[1].entry_idx();
+        let entry_idx = app.syscall_tab.display_lines[1].entry_idx();
 
         // One click on a foldable header both selects and toggles it, like Enter.
         app.handle_mouse(mouse_click(0, 1));
-        assert_eq!(app.selected_line, 1);
+        assert_eq!(app.syscall_tab.selected_line, 1);
         assert!(
-            app.expanded_items.contains(&entry_idx),
+            app.syscall_tab.expanded_items.contains(&entry_idx),
             "a single click should expand the header"
         );
 
         // Clicking it again collapses it.
         app.handle_mouse(mouse_click(0, 1));
-        assert!(!app.expanded_items.contains(&entry_idx));
+        assert!(!app.syscall_tab.expanded_items.contains(&entry_idx));
     }
 
     #[test]
     fn click_past_the_last_row_keeps_the_selection() {
         let mut app = app(TRACE);
         with_full_list_area(&mut app);
-        app.selected_line = 2;
+        app.syscall_tab.selected_line = 2;
 
         // TRACE has 5 entries (display lines 0..=4); row 20 is empty space.
         app.handle_mouse(mouse_click(0, 20));
-        assert_eq!(app.selected_line, 2, "an empty-space click changes nothing");
+        assert_eq!(
+            app.syscall_tab.selected_line, 2,
+            "an empty-space click changes nothing"
+        );
     }
 
     #[test]
@@ -3089,22 +3205,27 @@ mod tests {
         with_full_list_area(&mut app);
 
         // Expand the syscall and its arguments to surface the ArgumentLine.
-        app.selected_line = 0;
+        app.syscall_tab.selected_line = 0;
         key(&mut app, KeyCode::Enter); // expand syscall
         let args_line = app
+            .syscall_tab
             .display_lines
             .iter()
             .position(|l| matches!(l, DisplayLine::ArgumentsHeader { .. }))
             .expect("arguments header present");
-        app.selected_line = args_line;
+        app.syscall_tab.selected_line = args_line;
         key(&mut app, KeyCode::Enter); // expand arguments
 
         // Find a jumpable argument line and its text-start column.
         let (jump_line, prefix_width) = app
+            .syscall_tab
             .display_lines
             .iter()
             .enumerate()
-            .find_map(|(i, _)| app.line_jump_target(i).map(|_| (i, app.line_prefix_width(i))))
+            .find_map(|(i, _)| {
+                app.line_jump_target(i)
+                    .map(|_| (i, app.line_prefix_width(i)))
+            })
             .map(|(i, w)| (i, w.unwrap()))
             .expect("a jumpable argument/return line exists");
 
@@ -3112,7 +3233,7 @@ mod tests {
         // Syscalls tab.
         app.handle_mouse(mouse_click(0, jump_line as u16));
         assert_eq!(app.active_tab, Tab::Syscalls);
-        assert_eq!(app.selected_line, jump_line);
+        assert_eq!(app.syscall_tab.selected_line, jump_line);
 
         // A click on the text glyphs jumps to the Files tab.
         app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));

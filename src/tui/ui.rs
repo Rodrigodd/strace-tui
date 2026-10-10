@@ -59,8 +59,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Draw main list
     let search_state = match app.active_tab {
         Tab::Syscalls => {
-            draw_list(f, app, chunks[2]);
-            &app.search_state
+            draw_syscall_list(f, app, chunks[2]);
+            &app.syscall_tab.search_state
         }
         Tab::Processes => {
             draw_process_list(f, app, chunks[2]);
@@ -207,24 +207,28 @@ fn format_syscall_name_spans(
     }
 }
 
-fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
     use super::app::DisplayLine;
 
     // Calculate scroll offset to keep selected item visible
     let visible_height = area.height as usize; // No borders, use full height
     app.update_visible_height(visible_height);
 
-    if app.selected_line >= app.scroll_offset + visible_height {
-        app.scroll_offset = app.selected_line.saturating_sub(visible_height - 1);
-    } else if app.selected_line < app.scroll_offset {
-        app.scroll_offset = app.selected_line;
+    if app.syscall_tab.selected_line >= app.syscall_tab.scroll_offset + visible_height {
+        app.syscall_tab.scroll_offset = app
+            .syscall_tab
+            .selected_line
+            .saturating_sub(visible_height - 1);
+    } else if app.syscall_tab.selected_line < app.syscall_tab.scroll_offset {
+        app.syscall_tab.scroll_offset = app.syscall_tab.selected_line;
     }
 
     let mut items = Vec::new();
 
     // Only render items in the visible window
-    let start = app.scroll_offset;
-    let end = (app.scroll_offset + visible_height).min(app.display_lines.len());
+    let start = app.syscall_tab.scroll_offset;
+    let end =
+        (app.syscall_tab.scroll_offset + visible_height).min(app.syscall_tab.display_lines.len());
     let width = area.width as usize;
 
     // Hidden processes collapse their graph column, but only when ghost mode is off: with ghost
@@ -237,7 +241,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     for line_idx in start..end {
-        let display_line = &app.display_lines[line_idx];
+        let display_line = &app.syscall_tab.display_lines[line_idx];
 
         let line_content = match display_line {
             DisplayLine::SyscallHeader {
@@ -246,7 +250,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 ..
             } => {
                 let entry = &app.entries[*entry_idx];
-                let is_expanded = app.expanded_items.contains(entry_idx);
+                let is_expanded = app.syscall_tab.expanded_items.contains(entry_idx);
                 let arrow = if is_expanded { "▼" } else { "▶" };
 
                 // Determine base style for special cases
@@ -255,7 +259,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 let is_exit = entry.exit_info.is_some();
 
                 // Override color if hidden
-                let base_color_override = if *is_hidden && app.show_hidden {
+                let base_color_override = if *is_hidden && app.syscall_tab.show_hidden {
                     Some(Color::DarkGray)
                 } else {
                     None
@@ -271,9 +275,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                     };
 
                     // Get graph for this entry
-                    let graph_chars = app
-                        .process_graph
-                        .render_graph_for_entry(*entry_idx, &app.entries, graph_hidden);
+                    let graph_chars = app.process_graph.render_graph_for_entry(
+                        *entry_idx,
+                        &app.entries,
+                        graph_hidden,
+                    );
                     let has_graph = !graph_chars.is_empty();
                     let graph_len = if has_graph { graph_chars.len() + 4 } else { 0 }; // +4 for "  "+"  "
 
@@ -345,9 +351,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                     let ret = entry.return_value.as_deref().unwrap_or("?");
 
                     // Get graph for this entry
-                    let graph_chars = app
-                        .process_graph
-                        .render_graph_for_entry(*entry_idx, &app.entries, graph_hidden);
+                    let graph_chars = app.process_graph.render_graph_for_entry(
+                        *entry_idx,
+                        &app.entries,
+                        graph_hidden,
+                    );
                     let has_graph = !graph_chars.is_empty();
                     let graph_len = if has_graph { graph_chars.len() + 4 } else { 0 }; // +4 for "  "+"  "
 
@@ -487,7 +495,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 ..
             } => {
                 let entry = &app.entries[*entry_idx];
-                let args_expanded = app.expanded_arguments.contains(entry_idx);
+                let args_expanded = app.syscall_tab.expanded_arguments.contains(entry_idx);
                 let args_arrow = if args_expanded { "▼" } else { "▶" };
                 let args = split_arguments(&entry.arguments);
                 let prefix_str = App::tree_prefix_to_string_header(tree_prefix);
@@ -672,7 +680,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 ..
             } => {
                 let entry = &app.entries[*entry_idx];
-                let bt_expanded = app.expanded_backtraces.contains(entry_idx);
+                let bt_expanded = app.syscall_tab.expanded_backtraces.contains(entry_idx);
                 let bt_arrow = if bt_expanded { "▼" } else { "▶" };
                 let prefix_str = App::tree_prefix_to_string_header(tree_prefix);
 
@@ -811,7 +819,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         // Hover: underline the text glyphs (every span after the tree-prefix span) of a jumpable
         // Syscalls-tab row under the pointer, as a link affordance. The selected row is excluded so
         // the cursor styling wins where the two overlap.
-        let hovered = app.hovered_line == Some(line_idx) && line_idx != app.selected_line;
+        let hovered =
+            app.hovered_line == Some(line_idx) && line_idx != app.syscall_tab.selected_line;
         let line_content = if hovered
             && app.active_tab == super::app::Tab::Syscalls
             && app.line_jump_target(line_idx).is_some()
@@ -846,8 +855,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Calculate which item in the visible list to highlight
     let mut state = ratatui::widgets::ListState::default();
-    if app.selected_line >= start && app.selected_line < end {
-        state.select(Some(app.selected_line - app.scroll_offset));
+    if app.syscall_tab.selected_line >= start && app.syscall_tab.selected_line < end {
+        state.select(Some(
+            app.syscall_tab.selected_line - app.syscall_tab.scroll_offset,
+        ));
     }
 
     f.render_stateful_widget(list, area, &mut state);
@@ -1180,7 +1191,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hidden_count = app.hidden_syscalls.len();
     if hidden_count > 0 {
         footer_text.push_str(&format!(" | Hidden: {}", hidden_count));
-        if app.show_hidden {
+        if app.syscall_tab.show_hidden {
             footer_text.push_str(" (shown)");
         }
     }
