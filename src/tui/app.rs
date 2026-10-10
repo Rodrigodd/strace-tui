@@ -211,10 +211,6 @@ pub struct SyscallTabState {
     pub expanded_items: HashSet<usize>,
     pub expanded_arguments: HashSet<usize>,
     pub expanded_backtraces: HashSet<usize>,
-    /// Remember position before collapse, for the right-arrow re-expand
-    pub last_collapsed_position: Option<usize>,
-    /// Remember scroll_offset before collapse
-    pub last_collapsed_scroll: Option<usize>,
 }
 
 impl SyscallTabState {
@@ -224,8 +220,6 @@ impl SyscallTabState {
             expanded_items: HashSet::new(),
             expanded_arguments: HashSet::new(),
             expanded_backtraces: HashSet::new(),
-            last_collapsed_position: None,
-            last_collapsed_scroll: None,
         }
     }
 }
@@ -756,6 +750,8 @@ impl App {
 
         // Hidden syscalls or processes may have changed
         self.files_tab.dirty = true;
+
+        self.syscall_tab.list.note_rebuild();
     }
 
     /// Run `f` with the Files tab state and what it needs from the app
@@ -1232,8 +1228,7 @@ impl App {
                     .position(|line| line.entry_idx() >= entry_idx)
             });
         if let Some(pos) = pos {
-            self.syscall_tab.last_collapsed_position = None;
-            self.syscall_tab.last_collapsed_scroll = None;
+            self.syscall_tab.list.clear_folds();
             self.syscall_tab.list.selected = pos;
             // Center the target on screen
             self.syscall_tab.list.scroll_offset =
@@ -1243,16 +1238,14 @@ impl App {
     }
 
     fn move_up(&mut self) {
-        self.syscall_tab.last_collapsed_position = None; // Clear memory on navigation
-        self.syscall_tab.last_collapsed_scroll = None;
+        self.syscall_tab.list.clear_folds(); // Clear fold memory on navigation
         if self.syscall_tab.list.selected > 0 {
             self.syscall_tab.list.selected -= 1;
         }
     }
 
     fn move_down(&mut self) {
-        self.syscall_tab.last_collapsed_position = None; // Clear memory on navigation
-        self.syscall_tab.last_collapsed_scroll = None;
+        self.syscall_tab.list.clear_folds(); // Clear fold memory on navigation
         if self.syscall_tab.list.selected + 1 < self.syscall_tab.list.lines.len() {
             self.syscall_tab.list.selected += 1;
         }
@@ -1300,8 +1293,7 @@ impl App {
                 && let Some(entry) = self.entries.get(line.entry_idx())
                 && entry.pid == current_pid
             {
-                self.syscall_tab.last_collapsed_position = None;
-                self.syscall_tab.last_collapsed_scroll = None;
+                self.syscall_tab.list.clear_folds();
                 self.syscall_tab.list.selected = pos;
                 return;
             }
@@ -1351,8 +1343,7 @@ impl App {
                 && let Some(entry) = self.entries.get(line.entry_idx())
                 && entry.pid == current_pid
             {
-                self.syscall_tab.last_collapsed_position = None;
-                self.syscall_tab.last_collapsed_scroll = None;
+                self.syscall_tab.list.clear_folds();
                 self.syscall_tab.list.selected = pos;
                 return;
             }
@@ -1445,8 +1436,8 @@ impl App {
                         idx,
                         self.syscall_tab.list.scroll_offset
                     );
-                    self.syscall_tab.last_collapsed_scroll =
-                        Some(self.syscall_tab.list.scroll_offset);
+                    // Enter-toggle is not part of the Left/Right fold pair; drop any saved folds.
+                    self.syscall_tab.list.clear_folds();
                     let header_line = self.syscall_tab.list.selected;
 
                     self.syscall_tab.expanded_items.insert(idx);
@@ -1475,8 +1466,8 @@ impl App {
                         idx,
                         self.syscall_tab.list.scroll_offset
                     );
-                    self.syscall_tab.last_collapsed_scroll =
-                        Some(self.syscall_tab.list.scroll_offset);
+                    // Enter-toggle is not part of the Left/Right fold pair; drop any saved folds.
+                    self.syscall_tab.list.clear_folds();
                     let header_line = self.syscall_tab.list.selected;
 
                     self.syscall_tab.expanded_backtraces.insert(idx);
@@ -1511,8 +1502,8 @@ impl App {
                         idx,
                         self.syscall_tab.list.scroll_offset
                     );
-                    self.syscall_tab.last_collapsed_scroll =
-                        Some(self.syscall_tab.list.scroll_offset);
+                    // Enter-toggle is not part of the Left/Right fold pair; drop any saved folds.
+                    self.syscall_tab.list.clear_folds();
                     let header_line = self.syscall_tab.list.selected;
 
                     self.syscall_tab.expanded_arguments.insert(idx);
@@ -1555,100 +1546,32 @@ impl App {
             return;
         }
 
-        let saved_position = self.syscall_tab.last_collapsed_position;
-
-        log::debug!(
-            "expand_current: selected_line={}, saved_position={:?}",
-            self.syscall_tab.list.selected,
-            saved_position
-        );
-
         match &self.syscall_tab.list.lines[self.syscall_tab.list.selected] {
             DisplayLine::SyscallHeader { entry_idx, .. } => {
                 // Expand syscall if not already expanded
                 let idx = *entry_idx;
                 if !self.syscall_tab.expanded_items.contains(&idx) {
-                    log::debug!("Expanding syscall {}", idx);
                     let header_line = self.syscall_tab.list.selected;
-
-                    // Save current scroll for future collapse (always save before expanding)
-                    log::debug!(
-                        "Saving scroll_offset={} for future collapse",
-                        self.syscall_tab.list.scroll_offset
-                    );
-                    self.syscall_tab.last_collapsed_scroll =
-                        Some(self.syscall_tab.list.scroll_offset);
-
                     self.syscall_tab.expanded_items.insert(idx);
                     self.rebuild_display_lines();
-
-                    // Restore cursor position if we just collapsed this
-                    if let Some(saved_line) = saved_position
-                        && saved_line < self.syscall_tab.list.lines.len()
-                    {
-                        log::debug!("Restoring cursor position to {}", saved_line);
-                        self.syscall_tab.list.selected = saved_line;
-                    }
-
-                    // Always adjust scroll to show full list when expanding
-                    log::debug!("Adjusting scroll after expansion");
-                    self.adjust_scroll_after_expansion(header_line);
-                    log::debug!(
-                        "After expand_current (syscall), scroll_offset={}",
-                        self.syscall_tab.list.scroll_offset
-                    );
+                    self.restore_fold_or_adjust(header_line);
                 }
             }
             DisplayLine::ArgumentsHeader { entry_idx, .. } => {
                 // Expand arguments if not already expanded
                 let idx = *entry_idx;
                 if !self.syscall_tab.expanded_arguments.contains(&idx) {
-                    log::debug!("Expanding arguments {}", idx);
                     let header_line = self.syscall_tab.list.selected;
-
-                    // Save current scroll for future collapse (always save before expanding)
-                    log::debug!(
-                        "Saving scroll_offset={} for future collapse",
-                        self.syscall_tab.list.scroll_offset
-                    );
-                    self.syscall_tab.last_collapsed_scroll =
-                        Some(self.syscall_tab.list.scroll_offset);
-
                     self.syscall_tab.expanded_arguments.insert(idx);
                     self.rebuild_display_lines();
-
-                    // Restore cursor position if we just collapsed this
-                    if let Some(saved_line) = saved_position
-                        && saved_line < self.syscall_tab.list.lines.len()
-                    {
-                        log::debug!("Restoring cursor position to {}", saved_line);
-                        self.syscall_tab.list.selected = saved_line;
-                    }
-
-                    // Always adjust scroll to show full list when expanding
-                    log::debug!("Adjusting scroll after expansion");
-                    self.adjust_scroll_after_expansion(header_line);
-                    log::debug!(
-                        "After expand_current (arguments), scroll_offset={}",
-                        self.syscall_tab.list.scroll_offset
-                    );
+                    self.restore_fold_or_adjust(header_line);
                 }
             }
             DisplayLine::BacktraceHeader { entry_idx, .. } => {
                 // Expand backtrace if not already expanded
                 let idx = *entry_idx;
                 if !self.syscall_tab.expanded_backtraces.contains(&idx) {
-                    log::debug!("Expanding backtrace {}", idx);
                     let header_line = self.syscall_tab.list.selected;
-
-                    // Save current scroll for future collapse (always save before expanding)
-                    log::debug!(
-                        "Saving scroll_offset={} for future collapse",
-                        self.syscall_tab.list.scroll_offset
-                    );
-                    self.syscall_tab.last_collapsed_scroll =
-                        Some(self.syscall_tab.list.scroll_offset);
-
                     self.syscall_tab.expanded_backtraces.insert(idx);
                     // Resolve on-demand
                     if let Some(entry) = self.entries.get_mut(idx)
@@ -1657,35 +1580,26 @@ impl App {
                         let _ = self.resolver.resolve_frames(&mut entry.backtrace);
                     }
                     self.rebuild_display_lines();
-
-                    // Restore cursor position if we just collapsed this
-                    if let Some(saved_line) = saved_position
-                        && saved_line < self.syscall_tab.list.lines.len()
-                    {
-                        log::debug!("Restoring cursor position to {}", saved_line);
-                        self.syscall_tab.list.selected = saved_line;
-                    }
-
-                    // Always adjust scroll to show full list when expanding
-                    log::debug!("Adjusting scroll after expansion");
-                    self.adjust_scroll_after_expansion(header_line);
-                    log::debug!(
-                        "After expand_current (backtrace), scroll_offset={}",
-                        self.syscall_tab.list.scroll_offset
-                    );
+                    self.restore_fold_or_adjust(header_line);
                 }
             }
             _ => {
                 // For other line types, do nothing
             }
         }
+    }
 
-        // Only clear saved position if we used it (restored cursor)
-        if saved_position.is_some() {
-            log::debug!("Clearing saved position after restore");
-            self.syscall_tab.last_collapsed_position = None;
+    /// After a Right re-expand has rebuilt the list, restore the cursor+scroll saved by the
+    /// matching collapse (consuming it from the fold stack). If no valid saved position exists
+    /// (fresh expand, or the stack was invalidated by an unrelated list change), fall back to the
+    /// usual "scroll so the whole expanded item is visible".
+    fn restore_fold_or_adjust(&mut self, header_line: usize) {
+        if let Some((line, scroll)) = self.syscall_tab.list.pop_fold() {
+            self.syscall_tab.list.selected = line;
+            self.syscall_tab.list.scroll_offset = scroll;
+        } else {
+            self.adjust_scroll_after_expansion(header_line);
         }
-        // Keep last_collapsed_scroll for the next collapse
     }
 
     fn collapse_deepest(&mut self) {
@@ -1693,18 +1607,10 @@ impl App {
             return;
         }
 
-        log::debug!(
-            "collapse_deepest: selected_line={}, scroll_offset={}, last_collapsed_scroll={:?}",
-            self.syscall_tab.list.selected,
-            self.syscall_tab.list.scroll_offset,
-            self.syscall_tab.last_collapsed_scroll
-        );
-
-        // Save current position for potential re-expansion with right arrow
-        let saved_position = Some(self.syscall_tab.list.selected);
-
-        // Get the saved scroll from before expansion (to restore it)
-        let scroll_to_restore = self.syscall_tab.last_collapsed_scroll;
+        // Remember the cursor line and scroll so a later Right re-expand returns here. Captured
+        // before the collapse rebuild; pushed onto the fold stack after it (see the tail).
+        let saved_line = self.syscall_tab.list.selected;
+        let saved_scroll = self.syscall_tab.list.scroll_offset;
 
         // Collapse the deepest surrounding fold based on current line type
         match &self.syscall_tab.list.lines[self.syscall_tab.list.selected] {
@@ -1803,21 +1709,9 @@ impl App {
             }
         }
 
-        // Restore the scroll position from before expansion
-        if let Some(scroll) = scroll_to_restore {
-            log::debug!(
-                "Restoring scroll_offset from {} to {}",
-                self.syscall_tab.list.scroll_offset,
-                scroll
-            );
-            self.syscall_tab.list.scroll_offset = scroll;
-        } else {
-            log::debug!("No saved scroll to restore");
-        }
-
-        // Save position for potential re-expansion with right arrow
-        self.syscall_tab.last_collapsed_position = saved_position;
-        // Keep the scroll saved for re-expansion (don't change last_collapsed_scroll)
+        // Remember where we were so a Right re-expand of this fold returns here. Pushed after the
+        // collapse's rebuild so the fold-stack generation matches the current list.
+        self.syscall_tab.list.push_fold(saved_line, saved_scroll);
     }
 
     fn expand_all(&mut self) {
@@ -3237,6 +3131,68 @@ mod tests {
             app.active_tab,
             Tab::Syscalls,
             "clicking the text glyphs of a process detail row should jump to the Syscalls tab"
+        );
+    }
+
+    #[test]
+    fn syscalls_left_then_right_restores_the_cursor() {
+        // A syscall with a backtrace so the expanded item has child rows to sit the cursor on.
+        let trace = &[
+            "1 openat(AT_FDCWD, \"/x\", O_RDONLY) = 3",
+            " > /bin/app(main+0x10) [0x1234]",
+            " > /bin/app(start+0x4) [0x1000]",
+            "1 close(3) = 0",
+        ];
+        let mut app = app(trace);
+        with_full_list_area(&mut app);
+
+        // Expand the first syscall, then its backtrace, and move onto a backtrace child line.
+        app.syscall_tab.list.selected = 0;
+        key(&mut app, KeyCode::Enter); // expand syscall
+        let bt_header = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::BacktraceHeader { .. }))
+            .expect("backtrace header present");
+        app.syscall_tab.list.selected = bt_header;
+        key(&mut app, KeyCode::Right); // expand backtrace
+        // Land on the first backtrace child row.
+        let child = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| {
+                matches!(
+                    l,
+                    DisplayLine::BacktraceFrame { .. } | DisplayLine::BacktraceResolved { .. }
+                )
+            })
+            .expect("a backtrace child row exists");
+        app.syscall_tab.list.selected = child;
+
+        // Left collapses the backtrace (cursor moves to the header); Right re-expands and must
+        // return the cursor to the child row it was on.
+        key(&mut app, KeyCode::Left);
+        assert_ne!(
+            app.syscall_tab.list.selected, child,
+            "collapsing moves the cursor off the child row"
+        );
+        key(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.syscall_tab.list.selected, child,
+            "re-expanding restores the cursor to the collapsed child row"
+        );
+
+        // Consume-on-use: a second Right (no new collapse) does not re-restore.
+        key(&mut app, KeyCode::Up);
+        let moved = app.syscall_tab.list.selected;
+        key(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.syscall_tab.list.selected, moved,
+            "the saved position is consumed; a later Right does not jump back"
         );
     }
 }

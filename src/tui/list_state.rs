@@ -25,6 +25,25 @@ pub struct ListState<L> {
     pub search: SearchState,
     /// Ghost mode: show hidden entries dimmed instead of removing them.
     pub show_hidden: bool,
+    /// LIFO stack of cursor positions saved by collapses, for the Left-then-Right restore (see
+    /// [`push_fold`](Self::push_fold)). Only valid while the list has changed by nothing but the
+    /// matching collapse/re-expand rebuilds; a stale generation discards it.
+    fold_stack: Vec<FoldFrame>,
+    /// Bumped on every rebuild. `pop_fold` tolerates exactly the re-expand's own rebuild; any
+    /// larger gap means an unrelated list change (hide, search, jump, a different fold) happened,
+    /// so the stack is discarded.
+    fold_generation: u64,
+    /// The generation the stack was last synced to (by `push_fold`).
+    fold_stack_generation: u64,
+}
+
+/// A cursor position saved when a fold was collapsed, restored when it is re-expanded.
+#[derive(Clone, Copy)]
+struct FoldFrame {
+    /// Line index the cursor was on at collapse.
+    line: usize,
+    /// Scroll offset to restore on re-expand.
+    scroll: usize,
 }
 
 impl<L> ListState<L> {
@@ -36,6 +55,9 @@ impl<L> ListState<L> {
             visible_height: DEFAULT_VISIBLE_HEIGHT,
             search: SearchState::new(),
             show_hidden: false,
+            fold_stack: Vec::new(),
+            fold_generation: 0,
+            fold_stack_generation: 0,
         }
     }
 
@@ -45,6 +67,51 @@ impl<L> ListState<L> {
 
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
+    }
+
+    /// Record that `lines` was rebuilt. Bumps the fold generation so a stale fold stack is
+    /// detected by `pop_fold`. Call once per rebuild, right after reassigning `lines`.
+    pub fn note_rebuild(&mut self) {
+        self.fold_generation = self.fold_generation.wrapping_add(1);
+    }
+
+    /// Discard the fold cursor stack. Call on an action that is not part of a Left/Right
+    /// collapse-reexpand pair -- plain cursor navigation, a jump, an Enter toggle -- so a later
+    /// re-expand cannot restore a cursor the user has since moved away from.
+    pub fn clear_folds(&mut self) {
+        self.fold_stack.clear();
+    }
+
+    /// Remember the current cursor line and a scroll offset to restore when the fold just collapsed
+    /// is re-expanded. The caller collapses (which rebuilds, bumping the generation) and then calls
+    /// this, which re-syncs the stack to the new generation so the push stays valid.
+    pub fn push_fold(&mut self, line: usize, scroll: usize) {
+        self.fold_stack.push(FoldFrame { line, scroll });
+        self.fold_stack_generation = self.fold_generation;
+    }
+
+    /// Pop the most recently pushed fold cursor, if the stack is still valid. The re-expand that
+    /// calls this has itself rebuilt once (generation +1 since the matching collapse's push), which
+    /// is tolerated; any larger gap means an unrelated list change invalidated the stack, so it is
+    /// cleared and `None` returned. On success the returned `(line, scroll)` is re-synced so the
+    /// next re-expand (restoring an earlier collapse) is in turn tolerated.
+    ///
+    /// Returns `(line, scroll)` clamped so `line` is a valid index into the current `lines`.
+    pub fn pop_fold(&mut self) -> Option<(usize, usize)> {
+        // The caller rebuilt once as part of re-expanding; accept exactly that one bump.
+        if self.fold_generation != self.fold_stack_generation.wrapping_add(1) {
+            self.fold_stack.clear();
+            return None;
+        }
+        let frame = self.fold_stack.pop()?;
+        // Re-sync to the generation left by this re-expand's rebuild, so popping the next (earlier)
+        // frame on a subsequent re-expand is likewise tolerated.
+        self.fold_stack_generation = self.fold_generation;
+        if self.lines.is_empty() {
+            return None;
+        }
+        let line = frame.line.min(self.lines.len() - 1);
+        Some((line, frame.scroll))
     }
 
     /// Move `scroll_offset` the minimum amount so `selected` is inside the visible window.
@@ -220,5 +287,60 @@ mod tests {
         s.scroll_page(false, false);
         assert_eq!(s.scroll_offset, 10);
         assert_eq!(s.selected, 13);
+    }
+
+    #[test]
+    fn fold_stack_restores_in_lifo_order() {
+        // Collapse A (rebuild, push), collapse B (rebuild, push), then re-expand twice.
+        let mut s = list(100, 10, 0, 0);
+        s.note_rebuild(); // collapse A rebuild
+        s.push_fold(5, 1);
+        s.note_rebuild(); // collapse B rebuild
+        s.push_fold(9, 2);
+
+        s.note_rebuild(); // re-expand B rebuild
+        assert_eq!(
+            s.pop_fold(),
+            Some((9, 2)),
+            "last collapsed is restored first"
+        );
+        s.note_rebuild(); // re-expand A rebuild
+        assert_eq!(s.pop_fold(), Some((5, 1)));
+        // Stack is now empty.
+        s.note_rebuild();
+        assert_eq!(s.pop_fold(), None);
+    }
+
+    #[test]
+    fn fold_stack_is_discarded_by_an_unrelated_rebuild() {
+        let mut s = list(100, 10, 0, 0);
+        s.note_rebuild(); // collapse rebuild
+        s.push_fold(5, 1);
+
+        // An unrelated list change (hide/search/jump) rebuilds without pushing...
+        s.note_rebuild();
+        // ...then the re-expand rebuilds. The gap is now 2, so the stack is invalidated.
+        s.note_rebuild();
+        assert_eq!(s.pop_fold(), None);
+    }
+
+    #[test]
+    fn clear_folds_drops_the_stack() {
+        let mut s = list(100, 10, 0, 0);
+        s.note_rebuild();
+        s.push_fold(5, 1);
+        s.clear_folds();
+        s.note_rebuild(); // re-expand rebuild
+        assert_eq!(s.pop_fold(), None);
+    }
+
+    #[test]
+    fn pop_fold_clamps_the_line_to_the_current_list() {
+        // The saved line is past the end of a now-shorter list: it is clamped to the last line.
+        let mut s = list(3, 10, 0, 0);
+        s.note_rebuild();
+        s.push_fold(50, 7);
+        s.note_rebuild();
+        assert_eq!(s.pop_fold(), Some((2, 7)));
     }
 }
