@@ -1,5 +1,6 @@
 mod app;
 mod file_list;
+mod list_state;
 mod process_graph;
 mod process_list;
 mod syscall_colors;

@@ -60,7 +60,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let search_state = match app.active_tab {
         Tab::Syscalls => {
             draw_syscall_list(f, app, chunks[2]);
-            &app.syscall_tab.search_state
+            &app.syscall_tab.list.search
         }
         Tab::Processes => {
             draw_process_list(f, app, chunks[2]);
@@ -212,23 +212,14 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Calculate scroll offset to keep selected item visible
     let visible_height = area.height as usize; // No borders, use full height
-    app.update_visible_height(visible_height);
-
-    if app.syscall_tab.selected_line >= app.syscall_tab.scroll_offset + visible_height {
-        app.syscall_tab.scroll_offset = app
-            .syscall_tab
-            .selected_line
-            .saturating_sub(visible_height - 1);
-    } else if app.syscall_tab.selected_line < app.syscall_tab.scroll_offset {
-        app.syscall_tab.scroll_offset = app.syscall_tab.selected_line;
-    }
+    app.syscall_tab.list.clamp_to_selection(visible_height);
 
     let mut items = Vec::new();
 
     // Only render items in the visible window
-    let start = app.syscall_tab.scroll_offset;
-    let end =
-        (app.syscall_tab.scroll_offset + visible_height).min(app.syscall_tab.display_lines.len());
+    let window = app.syscall_tab.list.window();
+    let start = window.start;
+    let end = window.end;
     let width = area.width as usize;
 
     // Hidden processes collapse their graph column, but only when ghost mode is off: with ghost
@@ -241,7 +232,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     for line_idx in start..end {
-        let display_line = &app.syscall_tab.display_lines[line_idx];
+        let display_line = &app.syscall_tab.list.lines[line_idx];
 
         let line_content = match display_line {
             DisplayLine::SyscallHeader {
@@ -259,7 +250,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
                 let is_exit = entry.exit_info.is_some();
 
                 // Override color if hidden
-                let base_color_override = if *is_hidden && app.syscall_tab.show_hidden {
+                let base_color_override = if *is_hidden && app.syscall_tab.list.show_hidden {
                     Some(Color::DarkGray)
                 } else {
                     None
@@ -820,7 +811,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
         // Syscalls-tab row under the pointer, as a link affordance. The selected row is excluded so
         // the cursor styling wins where the two overlap.
         let hovered =
-            app.hovered_line == Some(line_idx) && line_idx != app.syscall_tab.selected_line;
+            app.hovered_line == Some(line_idx) && line_idx != app.syscall_tab.list.selected;
         let line_content = if hovered
             && app.active_tab == super::app::Tab::Syscalls
             && app.line_jump_target(line_idx).is_some()
@@ -855,9 +846,9 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Calculate which item in the visible list to highlight
     let mut state = ratatui::widgets::ListState::default();
-    if app.syscall_tab.selected_line >= start && app.syscall_tab.selected_line < end {
+    if app.syscall_tab.list.selected >= start && app.syscall_tab.list.selected < end {
         state.select(Some(
-            app.syscall_tab.selected_line - app.syscall_tab.scroll_offset,
+            app.syscall_tab.list.selected - app.syscall_tab.list.scroll_offset,
         ));
     }
 
@@ -1191,7 +1182,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hidden_count = app.hidden_syscalls.len();
     if hidden_count > 0 {
         footer_text.push_str(&format!(" | Hidden: {}", hidden_count));
-        if app.syscall_tab.show_hidden {
+        if app.syscall_tab.list.show_hidden {
             footer_text.push_str(" (shown)");
         }
     }
