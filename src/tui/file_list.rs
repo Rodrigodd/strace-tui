@@ -1,7 +1,8 @@
 //! Files tab: every file, pipe, socket, ... touched by the trace, with the fd lifetimes that
 //! referred to it and the syscalls that used each of them.
 
-use super::app::{App, SearchState, TreeElement, TreePrefix};
+use super::app::{App, TreeElement, TreePrefix};
+use super::list_state::ListState;
 use super::syscall_colors::syscall_category_color;
 use crate::parser::{
     AccessStats, FdLifetime, FileAccess, FileAnalysis, FileResource, LifetimeEnd, ResourceKind,
@@ -146,17 +147,11 @@ fn group_accesses(resource: &FileResource, group: Option<usize>) -> &[FileAccess
 const ROOT_PREFIX: TreePrefix = [TreeElement::Null; 4];
 
 pub struct FileTabState {
-    pub display_lines: Vec<FileLine>,
-    pub selected_line: usize,
-    pub scroll_offset: usize,
-    pub last_visible_height: usize,
+    pub list: ListState<FileLine>,
     /// Expanded resources
     pub expanded: HashSet<usize>,
     /// Expanded lifetimes, and path access groups (`None`), by resource
     pub expanded_groups: HashSet<(usize, Option<usize>)>,
-    pub search_state: SearchState,
-    /// Ghost mode: show accesses hidden in the Syscalls tab dimmed instead of removing them
-    pub show_hidden: bool,
     /// Hidden syscalls or processes changed since the last rebuild
     pub dirty: bool,
 }
@@ -164,14 +159,9 @@ pub struct FileTabState {
 impl FileTabState {
     pub fn new(ctx: &FileCtx) -> Self {
         let mut state = Self {
-            display_lines: Vec::new(),
-            selected_line: 0,
-            scroll_offset: 0,
-            last_visible_height: 20,
+            list: ListState::new(),
             expanded: HashSet::new(),
             expanded_groups: HashSet::new(),
-            search_state: SearchState::new(),
-            show_hidden: false,
             dirty: false,
         };
         state.rebuild_display_lines(ctx);
@@ -181,10 +171,11 @@ impl FileTabState {
     pub fn rebuild_display_lines(&mut self, ctx: &FileCtx) {
         self.dirty = false;
         let previous = self
-            .display_lines
-            .get(self.selected_line)
+            .list
+            .lines
+            .get(self.list.selected)
             .map(|line| (line.resource, line.kind));
-        let screen_pos = self.selected_line.saturating_sub(self.scroll_offset);
+        let screen_pos = self.list.selected.saturating_sub(self.list.scroll_offset);
 
         let mut lines = Vec::new();
         for (r, resource) in ctx.files.resources.iter().enumerate() {
@@ -202,12 +193,12 @@ impl FileTabState {
                         .any(|a| !ctx.is_hidden(a))
             };
             let resource_visible = groups.iter().any(|&g| group_visible(g));
-            if !resource_visible && !self.show_hidden {
+            if !resource_visible && !self.list.show_hidden {
                 continue;
             }
             let groups: Vec<Option<usize>> = groups
                 .into_iter()
-                .filter(|&g| self.show_hidden || group_visible(g))
+                .filter(|&g| self.list.show_hidden || group_visible(g))
                 .collect();
             if groups.is_empty() {
                 continue;
@@ -254,7 +245,7 @@ impl FileTabState {
                     .iter()
                     .enumerate()
                     .map(|(idx, a)| (idx, resource_hidden || ctx.is_hidden(a)))
-                    .filter(|&(_, hidden)| self.show_hidden || !hidden)
+                    .filter(|&(_, hidden)| self.list.show_hidden || !hidden)
                     .collect();
                 let nested = App::build_nested_prefix(&prefix, is_last);
                 let info_count = group
@@ -290,7 +281,7 @@ impl FileTabState {
                 }
             }
         }
-        self.display_lines = lines;
+        self.list.lines = lines;
 
         // Keep the selection on the same line, or on its group or resource
         if let Some((resource, kind)) = previous {
@@ -303,41 +294,39 @@ impl FileTabState {
                 .or_else(|| self.line_of(resource, FileLineKind::Resource))
                 .or_else(|| {
                     // The next visible resource, or else the last one before it
-                    let after = self
-                        .display_lines
-                        .iter()
-                        .position(|l| l.resource > resource);
-                    after.or_else(|| self.display_lines.len().checked_sub(1))
+                    let after = self.list.lines.iter().position(|l| l.resource > resource);
+                    after.or_else(|| self.list.lines.len().checked_sub(1))
                 });
             if let Some(pos) = pos {
-                self.selected_line = pos;
-                self.scroll_offset = pos.saturating_sub(screen_pos);
+                self.list.selected = pos;
+                self.list.scroll_offset = pos.saturating_sub(screen_pos);
             }
         }
-        if self.selected_line >= self.display_lines.len() {
-            self.selected_line = self.display_lines.len().saturating_sub(1);
+        if self.list.selected >= self.list.lines.len() {
+            self.list.selected = self.list.lines.len().saturating_sub(1);
         }
 
-        if !self.search_state.query.is_empty() {
+        if !self.list.search.query.is_empty() {
             self.update_search_matches(ctx, false);
         }
     }
 
     fn line_of(&self, resource: usize, kind: FileLineKind) -> Option<usize> {
-        self.display_lines
+        self.list
+            .lines
             .iter()
             .position(|line| line.resource == resource && line.kind == kind)
     }
 
     fn select_line(&mut self, resource: usize, kind: FileLineKind) {
         if let Some(pos) = self.line_of(resource, kind) {
-            self.selected_line = pos;
+            self.list.selected = pos;
             self.ensure_visible();
         }
     }
 
     fn selected(&self) -> Option<&FileLine> {
-        self.display_lines.get(self.selected_line)
+        self.list.lines.get(self.list.selected)
     }
 
     /// Whether a line can be expanded, and if it is expanded
@@ -369,7 +358,7 @@ impl FileTabState {
         let accesses = group_accesses(res, lifetime);
         let idx = accesses.iter().position(|a| a.entry_idx == entry_idx);
         if idx.is_some_and(|i| ctx.is_hidden(&accesses[i])) {
-            self.show_hidden = true;
+            self.list.show_hidden = true;
         }
         self.expanded.insert(resource);
         self.expanded_groups.insert((resource, lifetime));
@@ -383,9 +372,9 @@ impl FileTabState {
             .line_of(resource, kind)
             .or_else(|| self.line_of(resource, FileLineKind::Resource));
         if let Some(pos) = pos {
-            self.selected_line = pos;
+            self.list.selected = pos;
             // Center the target on screen
-            self.scroll_offset = pos.saturating_sub(self.last_visible_height / 2);
+            self.list.scroll_offset = pos.saturating_sub(self.list.visible_height / 2);
         }
     }
 
@@ -476,7 +465,7 @@ impl FileTabState {
     }
 
     pub fn handle_key(&mut self, event: KeyEvent, ctx: &FileCtx) -> FileAction {
-        if self.search_state.active {
+        if self.list.search.active {
             self.handle_search_key(event, ctx);
             return FileAction::None;
         }
@@ -484,20 +473,20 @@ impl FileTabState {
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         match event.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_line = self.selected_line.saturating_sub(1);
+                self.list.selected = self.list.selected.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_line + 1 < self.display_lines.len() {
-                    self.selected_line += 1;
+                if self.list.selected + 1 < self.list.lines.len() {
+                    self.list.selected += 1;
                 }
             }
             KeyCode::PageUp => self.scroll_page(true, false),
             KeyCode::PageDown => self.scroll_page(false, false),
             KeyCode::Char('u') if ctrl => self.scroll_page(true, true),
             KeyCode::Char('d') if ctrl => self.scroll_page(false, true),
-            KeyCode::Home | KeyCode::Char('g') => self.selected_line = 0,
+            KeyCode::Home | KeyCode::Char('g') => self.list.selected = 0,
             KeyCode::End | KeyCode::Char('G') => {
-                self.selected_line = self.display_lines.len().saturating_sub(1);
+                self.list.selected = self.list.lines.len().saturating_sub(1);
             }
             KeyCode::Enter | KeyCode::Char(' ') => return self.activate_current(ctx),
             KeyCode::Left => self.collapse_deepest(ctx),
@@ -516,7 +505,7 @@ impl FileTabState {
                 }
             }
             KeyCode::Char('.') => {
-                self.show_hidden = !self.show_hidden;
+                self.list.show_hidden = !self.list.show_hidden;
                 self.rebuild_display_lines(ctx);
             }
             KeyCode::Char('h') => {
@@ -526,55 +515,29 @@ impl FileTabState {
             }
             KeyCode::Char('H') => return FileAction::OpenFilterModal,
             KeyCode::Char('/') => self.start_search(),
-            KeyCode::Char('n') if !self.search_state.query.is_empty() => self.search_next(),
-            KeyCode::Char('N') if !self.search_state.query.is_empty() => self.search_previous(),
+            KeyCode::Char('n') if !self.list.search.query.is_empty() => self.search_next(),
+            KeyCode::Char('N') if !self.list.search.query.is_empty() => self.search_previous(),
             _ => {}
         }
         FileAction::None
     }
 
     fn ensure_visible(&mut self) {
-        if self.selected_line < self.scroll_offset {
-            self.scroll_offset = self.selected_line;
-        } else if self.selected_line >= self.scroll_offset + self.last_visible_height {
-            self.scroll_offset = self.selected_line.saturating_sub(self.last_visible_height) + 1;
+        if self.list.selected < self.list.scroll_offset {
+            self.list.scroll_offset = self.list.selected;
+        } else if self.list.selected >= self.list.scroll_offset + self.list.visible_height {
+            self.list.scroll_offset =
+                self.list.selected.saturating_sub(self.list.visible_height) + 1;
         }
     }
 
     fn scroll_page(&mut self, up: bool, half: bool) {
-        if self.display_lines.is_empty() {
-            return;
-        }
-        let page_size = if half {
-            self.last_visible_height / 2
-        } else {
-            self.last_visible_height
-        };
-
-        if up {
-            let amount = page_size.min(self.scroll_offset);
-            self.scroll_offset -= amount;
-            self.selected_line = self.selected_line.saturating_sub(page_size);
-        } else {
-            let max_scroll = self
-                .display_lines
-                .len()
-                .saturating_sub(self.last_visible_height);
-            self.scroll_offset = (self.scroll_offset + page_size).min(max_scroll);
-            self.selected_line = (self.selected_line + page_size).min(self.display_lines.len() - 1);
-        }
+        self.list.scroll_page(up, half);
     }
 
-    /// Mouse-wheel viewport scroll: move the window by `amount` lines, keeping the selection in view.
+    /// Mouse-wheel viewport scroll: delegates to the shared list state.
     pub(super) fn scroll_wheel(&mut self, up: bool, amount: usize) {
-        super::app::scroll_viewport(
-            &mut self.scroll_offset,
-            &mut self.selected_line,
-            self.display_lines.len(),
-            self.last_visible_height,
-            up,
-            amount,
-        );
+        self.list.scroll_wheel(up, amount);
     }
 
     /// Contents of an info line
@@ -685,12 +648,12 @@ impl FileTabState {
     // ----- Search -----
 
     fn start_search(&mut self) {
-        self.search_state.active = true;
-        self.search_state.original_position = self.selected_line;
-        self.search_state.original_scroll = self.scroll_offset;
-        self.search_state.query.clear();
-        self.search_state.matches.clear();
-        self.search_state.current_match_idx = 0;
+        self.list.search.active = true;
+        self.list.search.original_position = self.list.selected;
+        self.list.search.original_scroll = self.list.scroll_offset;
+        self.list.search.query.clear();
+        self.list.search.matches.clear();
+        self.list.search.current_match_idx = 0;
     }
 
     fn handle_search_key(&mut self, event: KeyEvent, ctx: &FileCtx) {
@@ -699,19 +662,19 @@ impl FileTabState {
             KeyCode::Char('n') if ctrl => self.search_next(),
             KeyCode::Char('p') if ctrl => self.search_previous(),
             KeyCode::Char(c) if !ctrl => {
-                self.search_state.query.push(c);
+                self.list.search.query.push(c);
                 self.update_search_matches(ctx, true);
             }
             KeyCode::Backspace => {
-                self.search_state.query.pop();
+                self.list.search.query.pop();
                 self.update_search_matches(ctx, true);
             }
-            KeyCode::Enter => self.search_state.active = false,
+            KeyCode::Enter => self.list.search.active = false,
             KeyCode::Esc => {
-                self.selected_line = self.search_state.original_position;
-                self.scroll_offset = self.search_state.original_scroll;
-                self.search_state.active = false;
-                self.search_state.query.clear();
+                self.list.selected = self.list.search.original_position;
+                self.list.scroll_offset = self.list.search.original_scroll;
+                self.list.search.active = false;
+                self.list.search.query.clear();
                 self.update_search_matches(ctx, false);
             }
             _ => {}
@@ -719,64 +682,68 @@ impl FileTabState {
     }
 
     fn update_search_matches(&mut self, ctx: &FileCtx, move_cursor: bool) {
-        self.search_state.matches.clear();
-        let query = self.search_state.query.to_lowercase();
+        self.list.search.matches.clear();
+        let query = self.list.search.query.to_lowercase();
 
         let flags: Vec<bool> = self
-            .display_lines
+            .list
+            .lines
             .iter()
             .map(|line| {
                 !query.is_empty() && self.line_text(line, ctx).to_lowercase().contains(&query)
             })
             .collect();
-        for (idx, (line, is_match)) in self.display_lines.iter_mut().zip(flags).enumerate() {
+        for (idx, (line, is_match)) in self.list.lines.iter_mut().zip(flags).enumerate() {
             line.is_search_match = is_match;
             if is_match {
-                self.search_state.matches.push(idx);
+                self.list.search.matches.push(idx);
             }
         }
 
-        if self.search_state.matches.is_empty() {
+        if self.list.search.matches.is_empty() {
             return;
         }
         let match_idx = self
-            .search_state
+            .list
+            .search
             .matches
             .iter()
-            .position(|&idx| idx >= self.selected_line)
+            .position(|&idx| idx >= self.list.selected)
             .unwrap_or(0);
-        self.search_state.current_match_idx = match_idx;
+        self.list.search.current_match_idx = match_idx;
         if move_cursor {
-            self.selected_line = self.search_state.matches[match_idx];
+            self.list.selected = self.list.search.matches[match_idx];
             self.ensure_visible();
         }
     }
 
     fn search_next(&mut self) {
-        if self.search_state.matches.is_empty() {
+        if self.list.search.matches.is_empty() {
             return;
         }
-        self.search_state.current_match_idx = self
-            .search_state
+        self.list.search.current_match_idx = self
+            .list
+            .search
             .matches
             .iter()
-            .position(|&idx| idx > self.selected_line)
+            .position(|&idx| idx > self.list.selected)
             .unwrap_or(0);
-        self.selected_line = self.search_state.matches[self.search_state.current_match_idx];
+        self.list.selected = self.list.search.matches[self.list.search.current_match_idx];
         self.ensure_visible();
     }
 
     fn search_previous(&mut self) {
-        if self.search_state.matches.is_empty() {
+        if self.list.search.matches.is_empty() {
             return;
         }
-        self.search_state.current_match_idx = self
-            .search_state
+        self.list.search.current_match_idx = self
+            .list
+            .search
             .matches
             .iter()
-            .rposition(|&idx| idx < self.selected_line)
-            .unwrap_or(self.search_state.matches.len() - 1);
-        self.selected_line = self.search_state.matches[self.search_state.current_match_idx];
+            .rposition(|&idx| idx < self.list.selected)
+            .unwrap_or(self.list.search.matches.len() - 1);
+        self.list.selected = self.list.search.matches[self.list.search.current_match_idx];
         self.ensure_visible();
     }
 }
@@ -1126,7 +1093,8 @@ mod tests {
     /// Lines other than info lines
     fn kinds(state: &FileTabState) -> Vec<(usize, FileLineKind, bool)> {
         state
-            .display_lines
+            .list
+            .lines
             .iter()
             .filter(|l| {
                 !matches!(
@@ -1139,7 +1107,7 @@ mod tests {
     }
 
     fn selected_kind(state: &FileTabState) -> FileLineKind {
-        state.display_lines[state.selected_line].kind
+        state.list.lines[state.list.selected].kind
     }
 
     #[test]
@@ -1203,7 +1171,7 @@ mod tests {
         assert_eq!(selected_kind(&state), access(2));
 
         // Ghost mode shows them dimmed
-        state.show_hidden = true;
+        state.list.show_hidden = true;
         state.rebuild_display_lines(&ctx);
         assert_eq!(
             kinds(&state),
@@ -1237,7 +1205,8 @@ mod tests {
         state.expanded_groups.insert((0, Some(0)));
         state.rebuild_display_lines(&ctx);
         let texts: Vec<String> = state
-            .display_lines
+            .list
+            .lines
             .iter()
             .map(|l| state.line_text(l, &ctx))
             .collect();
@@ -1271,15 +1240,14 @@ mod tests {
         );
 
         // Enter on "First access" jumps to the openat
-        state.selected_line = 6;
+        state.list.selected = 6;
         assert!(matches!(
             state.activate_current(&ctx),
             FileAction::JumpToEntry(1)
         ));
 
         let columns = |line: usize| -> String {
-            let (_, columns) =
-                state.line_spans(&state.display_lines[line], &ctx, &|_| Color::White);
+            let (_, columns) = state.line_spans(&state.list.lines[line], &ctx, &|_| Color::White);
             columns.iter().map(|s| s.content.as_ref()).collect()
         };
         assert_eq!(columns(0), "   2B          1    4            1,...");

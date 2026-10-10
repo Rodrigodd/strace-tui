@@ -872,12 +872,12 @@ impl App {
 
     pub fn handle_event(&mut self, event: KeyEvent) {
         // Priority 1: Search mode
-        if self.active_tab == Tab::Processes && self.process_tab.search_state.active {
+        if self.active_tab == Tab::Processes && self.process_tab.list.search.active {
             self.process_tab
                 .handle_key(event, &self.entries, &self.hidden_pids);
             return;
         }
-        if self.active_tab == Tab::Files && self.files_tab.search_state.active {
+        if self.active_tab == Tab::Files && self.files_tab.list.search.active {
             self.sync_files_tab();
             self.with_files_tab(|tab, ctx| tab.handle_key(event, ctx));
             return;
@@ -1107,12 +1107,12 @@ impl App {
                 self.syscall_tab.list.lines.len(),
             ),
             Tab::Processes => (
-                self.process_tab.scroll_offset,
-                self.process_tab.display_lines.len(),
+                self.process_tab.list.scroll_offset,
+                self.process_tab.list.lines.len(),
             ),
             Tab::Files => (
-                self.files_tab.scroll_offset,
-                self.files_tab.display_lines.len(),
+                self.files_tab.list.scroll_offset,
+                self.files_tab.list.lines.len(),
             ),
         }
     }
@@ -1154,7 +1154,7 @@ impl App {
                 self.toggle_current_line();
             }
             Tab::Processes => {
-                self.process_tab.selected_line = idx;
+                self.process_tab.list.selected = idx;
                 match self
                     .process_tab
                     .activate_current(&self.entries, &self.hidden_pids)
@@ -1172,7 +1172,7 @@ impl App {
                 }
             }
             Tab::Files => {
-                self.files_tab.selected_line = idx;
+                self.files_tab.list.selected = idx;
                 match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
                     FileAction::None => {}
                     FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
@@ -2808,30 +2808,6 @@ fn row_to_index(row: u16, area: &Rect, scroll_offset: usize, len: usize) -> Opti
     (idx < len).then_some(idx)
 }
 
-/// Scroll a viewport by `amount` lines in the `up` direction, nudging `selected` only as far as
-/// needed to keep it inside the visible window. The renderer snaps `scroll_offset` back to
-/// `selected` when the selection leaves the window, so the cursor must stay inside the window.
-pub(super) fn scroll_viewport(
-    scroll_offset: &mut usize,
-    selected: &mut usize,
-    len: usize,
-    height: usize,
-    up: bool,
-    amount: usize,
-) {
-    if len == 0 || height == 0 {
-        return;
-    }
-    let max_scroll = len.saturating_sub(height);
-    if up {
-        *scroll_offset = scroll_offset.saturating_sub(amount);
-    } else {
-        *scroll_offset = (*scroll_offset + amount).min(max_scroll);
-    }
-    let last_visible = (*scroll_offset + height).min(len).saturating_sub(1);
-    *selected = (*selected).clamp(*scroll_offset, last_visible);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3014,7 +2990,7 @@ mod tests {
         key(&mut app, KeyCode::Char('3')); // Files tab
         app.sync_files_tab();
         // Select the first resource row (/a) and hide it.
-        app.files_tab.selected_line = 0;
+        app.files_tab.list.selected = 0;
         key(&mut app, KeyCode::Char('h'));
         assert!(app.hidden_resources.contains(&0));
         // Its syscalls are hidden on the Syscalls tab too.
@@ -3062,56 +3038,6 @@ mod tests {
         assert_eq!(row_to_index(2, &area, 0, 3), Some(0));
         assert_eq!(row_to_index(4, &area, 0, 3), Some(2)); // last real line
         assert_eq!(row_to_index(5, &area, 0, 3), None); // first empty row
-    }
-
-    #[test]
-    fn scroll_viewport_down_moves_window_and_keeps_selection_visible() {
-        let (mut scroll, mut sel) = (0usize, 0usize);
-        // 100 lines, window of 10, scroll down 3. The viewport moves; the selection stays put
-        // until it would leave the window, then is nudged to the first visible row.
-        scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 3);
-        assert_eq!(scroll, 3);
-        assert_eq!(sel, 3); // was 0, off the top of 3..=12, clamped up to 3
-    }
-
-    #[test]
-    fn scroll_viewport_up_keeps_selection_visible() {
-        let (mut scroll, mut sel) = (20usize, 29usize);
-        scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
-        assert_eq!(scroll, 17);
-        assert_eq!(sel, 26); // 29 was below the new window 17..=26, clamped to the last row
-    }
-
-    #[test]
-    fn scroll_viewport_leaves_selection_alone_when_it_stays_visible() {
-        // Selection in the middle of the window: a scroll that keeps it visible must not move it.
-        let (mut scroll, mut sel) = (20usize, 25usize);
-        scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 3);
-        assert_eq!(scroll, 23);
-        assert_eq!(sel, 25); // still inside 23..=32, untouched
-    }
-
-    #[test]
-    fn scroll_viewport_clamps_at_the_ends() {
-        // Already at the top: scrolling up cannot move the window and leaves a visible cursor be.
-        let (mut scroll, mut sel) = (0usize, 5usize);
-        scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
-        assert_eq!((scroll, sel), (0, 5));
-
-        // Near the bottom: scroll_offset cannot exceed len - height.
-        let (mut scroll, mut sel) = (88usize, 95usize);
-        scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 5);
-        assert_eq!(scroll, 90); // 100 - 10
-        assert_eq!(sel, 95); // still inside the window 90..=99
-    }
-
-    #[test]
-    fn scroll_viewport_handles_empty_and_short_lists() {
-        let (mut scroll, mut sel) = (0usize, 0usize);
-        scroll_viewport(&mut scroll, &mut sel, 0, 10, false, 3); // empty
-        assert_eq!((scroll, sel), (0, 0));
-        scroll_viewport(&mut scroll, &mut sel, 5, 10, false, 3); // fewer lines than window
-        assert_eq!((scroll, sel), (0, 0)); // max_scroll is 0, selection stays visible
     }
 
     /// The list area starts at the very top so a screen row equals a display-line index

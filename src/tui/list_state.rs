@@ -127,3 +127,98 @@ impl<L> Default for ListState<L> {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `ListState` of `len` placeholder lines, a `height` window, scrolled to `scroll`, cursor at
+    /// `selected`.
+    fn list(len: usize, height: usize, scroll: usize, selected: usize) -> ListState<()> {
+        let mut s = ListState::new();
+        s.lines = vec![(); len];
+        s.visible_height = height;
+        s.scroll_offset = scroll;
+        s.selected = selected;
+        s
+    }
+
+    #[test]
+    fn scroll_wheel_down_moves_window_and_keeps_selection_visible() {
+        // 100 lines, window of 10, wheel down 3. The viewport moves; the cursor is nudged only as
+        // far as needed to stay visible (from 0, off the top of 3..=12, up to 3).
+        let mut s = list(100, 10, 0, 0);
+        s.scroll_wheel(false, 3);
+        assert_eq!(s.scroll_offset, 3);
+        assert_eq!(s.selected, 3);
+    }
+
+    #[test]
+    fn scroll_wheel_up_keeps_selection_visible() {
+        let mut s = list(100, 10, 20, 29);
+        s.scroll_wheel(true, 3);
+        assert_eq!(s.scroll_offset, 17);
+        assert_eq!(s.selected, 26); // 29 was below the new window 17..=26, clamped to the last row
+    }
+
+    #[test]
+    fn scroll_wheel_leaves_selection_alone_when_it_stays_visible() {
+        let mut s = list(100, 10, 20, 25);
+        s.scroll_wheel(false, 3);
+        assert_eq!(s.scroll_offset, 23);
+        assert_eq!(s.selected, 25); // still inside 23..=32, untouched
+    }
+
+    #[test]
+    fn scroll_wheel_clamps_at_the_ends() {
+        // Already at the top: a visible cursor is left alone.
+        let mut s = list(100, 10, 0, 5);
+        s.scroll_wheel(true, 3);
+        assert_eq!((s.scroll_offset, s.selected), (0, 5));
+
+        // Near the bottom: scroll_offset cannot exceed len - height.
+        let mut s = list(100, 10, 88, 95);
+        s.scroll_wheel(false, 5);
+        assert_eq!(s.scroll_offset, 90); // 100 - 10
+        assert_eq!(s.selected, 95); // still inside the window 90..=99
+    }
+
+    #[test]
+    fn scroll_wheel_handles_empty_and_short_lists() {
+        let mut s = list(0, 10, 0, 0);
+        s.scroll_wheel(false, 3); // empty
+        assert_eq!((s.scroll_offset, s.selected), (0, 0));
+        let mut s = list(5, 10, 0, 0); // fewer lines than the window
+        s.scroll_wheel(false, 3);
+        assert_eq!((s.scroll_offset, s.selected), (0, 0)); // max_scroll is 0
+    }
+
+    #[test]
+    fn clamp_to_selection_scrolls_the_window_onto_the_cursor() {
+        // Cursor below the window: the window moves down so the cursor is the last visible row.
+        let mut s = list(100, 10, 0, 25);
+        s.clamp_to_selection(10);
+        assert_eq!(s.scroll_offset, 16); // 25 - (10 - 1)
+        // Cursor above the window: the window moves up to the cursor.
+        let mut s = list(100, 10, 50, 20);
+        s.clamp_to_selection(10);
+        assert_eq!(s.scroll_offset, 20);
+    }
+
+    #[test]
+    fn window_is_clamped_to_the_line_count() {
+        let s = list(5, 10, 0, 0);
+        assert_eq!(s.window(), 0..5); // fewer lines than the window height
+        let s = list(100, 10, 20, 25);
+        assert_eq!(s.window(), 20..30);
+    }
+
+    #[test]
+    fn scroll_page_keeps_the_cursor_screen_row() {
+        // Cursor 3 rows into a 10-row window; a full page down keeps it 3 rows in.
+        let mut s = list(100, 10, 0, 3);
+        s.scroll_page(false, false);
+        assert_eq!(s.scroll_offset, 10);
+        assert_eq!(s.selected, 13);
+    }
+}

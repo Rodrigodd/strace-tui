@@ -1,4 +1,5 @@
-use super::app::{App, SearchState, TreeElement, TreePrefix};
+use super::app::{App, TreeElement, TreePrefix};
+use super::list_state::ListState;
 use super::process_graph::ProcessGraph;
 use crate::parser::SyscallEntry;
 use crate::parser::split_arguments;
@@ -228,17 +229,11 @@ pub struct ProcessTabState {
     index_by_pid: HashMap<u32, usize>,
     /// Each process's color in the process graph
     colors: HashMap<u32, Color>,
-    pub display_lines: Vec<ProcessLine>,
-    pub selected_line: usize,
-    pub scroll_offset: usize,
-    pub last_visible_height: usize,
+    pub list: ListState<ProcessLine>,
     pub expanded: HashSet<u32>,
     /// Processes whose Execs / Children sections are expanded
     pub expanded_execs: HashSet<u32>,
     pub expanded_children: HashSet<u32>,
-    pub search_state: SearchState,
-    /// Ghost mode: show hidden processes dimmed instead of removing them
-    pub show_hidden: bool,
 }
 
 const ROOT_PREFIX: TreePrefix = [TreeElement::Null; 4];
@@ -259,15 +254,10 @@ impl ProcessTabState {
             summaries,
             index_by_pid,
             colors,
-            display_lines: Vec::new(),
-            selected_line: 0,
-            scroll_offset: 0,
-            last_visible_height: 20,
+            list: ListState::new(),
             expanded: HashSet::new(),
             expanded_execs: HashSet::new(),
             expanded_children: HashSet::new(),
-            search_state: SearchState::new(),
-            show_hidden: false,
         };
         state.rebuild_display_lines(entries, &HashSet::new());
         state
@@ -364,15 +354,16 @@ impl ProcessTabState {
 
     pub fn rebuild_display_lines(&mut self, entries: &[SyscallEntry], hidden_pids: &HashSet<u32>) {
         let previous = self
-            .display_lines
-            .get(self.selected_line)
+            .list
+            .lines
+            .get(self.list.selected)
             .map(|line| (line.pid, line.kind));
-        let screen_pos = self.selected_line.saturating_sub(self.scroll_offset);
+        let screen_pos = self.list.selected.saturating_sub(self.list.scroll_offset);
 
         let mut lines = Vec::new();
         for summary in &self.summaries {
             let pid = summary.pid;
-            if !self.show_hidden && hidden_pids.contains(&pid) {
+            if !self.list.show_hidden && hidden_pids.contains(&pid) {
                 continue;
             }
             lines.push(ProcessLine {
@@ -421,26 +412,27 @@ impl ProcessTabState {
                 }
             }
         }
-        self.display_lines = lines;
+        self.list.lines = lines;
 
         // Keep the selection on the same line, or on the row of the same process
         if let Some((pid, kind)) = previous {
             let pos = self
-                .display_lines
+                .list
+                .lines
                 .iter()
                 .position(|line| line.pid == pid && line.kind == kind)
                 .or_else(|| self.row_line(pid))
                 .or_else(|| self.nearest_visible_row(pid));
             if let Some(pos) = pos {
-                self.selected_line = pos;
-                self.scroll_offset = pos.saturating_sub(screen_pos);
+                self.list.selected = pos;
+                self.list.scroll_offset = pos.saturating_sub(screen_pos);
             }
         }
-        if self.selected_line >= self.display_lines.len() {
-            self.selected_line = self.display_lines.len().saturating_sub(1);
+        if self.list.selected >= self.list.lines.len() {
+            self.list.selected = self.list.lines.len().saturating_sub(1);
         }
 
-        if !self.search_state.query.is_empty() {
+        if !self.list.search.query.is_empty() {
             self.update_search_matches(entries, false);
         }
     }
@@ -459,7 +451,8 @@ impl ProcessTabState {
     }
 
     fn line_of(&self, pid: u32, kind: ProcessLineKind) -> Option<usize> {
-        self.display_lines
+        self.list
+            .lines
             .iter()
             .position(|line| line.pid == pid && line.kind == kind)
     }
@@ -470,7 +463,7 @@ impl ProcessTabState {
 
     fn select_line(&mut self, pid: u32, kind: ProcessLineKind) {
         if let Some(pos) = self.line_of(pid, kind) {
-            self.selected_line = pos;
+            self.list.selected = pos;
             self.ensure_visible();
         }
     }
@@ -536,15 +529,16 @@ impl ProcessTabState {
     }
 
     fn ensure_visible(&mut self) {
-        if self.selected_line < self.scroll_offset {
-            self.scroll_offset = self.selected_line;
-        } else if self.selected_line >= self.scroll_offset + self.last_visible_height {
-            self.scroll_offset = self.selected_line.saturating_sub(self.last_visible_height) + 1;
+        if self.list.selected < self.list.scroll_offset {
+            self.list.scroll_offset = self.list.selected;
+        } else if self.list.selected >= self.list.scroll_offset + self.list.visible_height {
+            self.list.scroll_offset =
+                self.list.selected.saturating_sub(self.list.visible_height) + 1;
         }
     }
 
     fn selected(&self) -> Option<&ProcessLine> {
-        self.display_lines.get(self.selected_line)
+        self.list.lines.get(self.list.selected)
     }
 
     /// Spans for a detail line (everything except `Row`), without the tree prefix
@@ -741,7 +735,7 @@ impl ProcessTabState {
         entries: &[SyscallEntry],
         hidden_pids: &HashSet<u32>,
     ) -> ProcessAction {
-        if self.search_state.active {
+        if self.list.search.active {
             self.handle_search_key(event, entries);
             return ProcessAction::None;
         }
@@ -749,20 +743,20 @@ impl ProcessTabState {
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         match event.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_line = self.selected_line.saturating_sub(1);
+                self.list.selected = self.list.selected.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_line + 1 < self.display_lines.len() {
-                    self.selected_line += 1;
+                if self.list.selected + 1 < self.list.lines.len() {
+                    self.list.selected += 1;
                 }
             }
             KeyCode::PageUp => self.scroll_page(true, false),
             KeyCode::PageDown => self.scroll_page(false, false),
             KeyCode::Char('u') if ctrl => self.scroll_page(true, true),
             KeyCode::Char('d') if ctrl => self.scroll_page(false, true),
-            KeyCode::Home | KeyCode::Char('g') => self.selected_line = 0,
+            KeyCode::Home | KeyCode::Char('g') => self.list.selected = 0,
             KeyCode::End | KeyCode::Char('G') => {
-                self.selected_line = self.display_lines.len().saturating_sub(1);
+                self.list.selected = self.list.lines.len().saturating_sub(1);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 return self.activate_current(entries, hidden_pids);
@@ -789,13 +783,13 @@ impl ProcessTabState {
                 }
             }
             KeyCode::Char('.') => {
-                self.show_hidden = !self.show_hidden;
+                self.list.show_hidden = !self.list.show_hidden;
                 self.rebuild_display_lines(entries, hidden_pids);
             }
             KeyCode::Char('H') => return ProcessAction::OpenFilterModal,
             KeyCode::Char('/') => self.start_search(),
-            KeyCode::Char('n') if !self.search_state.query.is_empty() => self.search_next(),
-            KeyCode::Char('N') if !self.search_state.query.is_empty() => self.search_previous(),
+            KeyCode::Char('n') if !self.list.search.query.is_empty() => self.search_next(),
+            KeyCode::Char('N') if !self.list.search.query.is_empty() => self.search_previous(),
             _ => {}
         }
         ProcessAction::None
@@ -803,8 +797,8 @@ impl ProcessTabState {
 
     /// Select a process's row, turning on ghost mode if it is hidden
     fn go_to_process(&mut self, pid: u32, entries: &[SyscallEntry], hidden_pids: &HashSet<u32>) {
-        if Self::is_hidden(hidden_pids, pid) && !self.show_hidden {
-            self.show_hidden = true;
+        if Self::is_hidden(hidden_pids, pid) && !self.list.show_hidden {
+            self.list.show_hidden = true;
             self.rebuild_display_lines(entries, hidden_pids);
         }
         self.select_row(pid);
@@ -870,48 +864,21 @@ impl ProcessTabState {
     }
 
     fn scroll_page(&mut self, up: bool, half: bool) {
-        if self.display_lines.is_empty() {
-            return;
-        }
-        let page_size = if half {
-            self.last_visible_height / 2
-        } else {
-            self.last_visible_height
-        };
-
-        if up {
-            let amount = page_size.min(self.scroll_offset);
-            self.scroll_offset -= amount;
-            self.selected_line = self.selected_line.saturating_sub(page_size);
-        } else {
-            let max_scroll = self
-                .display_lines
-                .len()
-                .saturating_sub(self.last_visible_height);
-            self.scroll_offset = (self.scroll_offset + page_size).min(max_scroll);
-            self.selected_line = (self.selected_line + page_size).min(self.display_lines.len() - 1);
-        }
+        self.list.scroll_page(up, half);
     }
 
-    /// Mouse-wheel viewport scroll: move the window by `amount` lines, keeping the selection in view.
+    /// Mouse-wheel viewport scroll: delegates to the shared list state.
     pub(super) fn scroll_wheel(&mut self, up: bool, amount: usize) {
-        super::app::scroll_viewport(
-            &mut self.scroll_offset,
-            &mut self.selected_line,
-            self.display_lines.len(),
-            self.last_visible_height,
-            up,
-            amount,
-        );
+        self.list.scroll_wheel(up, amount);
     }
 
     fn start_search(&mut self) {
-        self.search_state.active = true;
-        self.search_state.original_position = self.selected_line;
-        self.search_state.original_scroll = self.scroll_offset;
-        self.search_state.query.clear();
-        self.search_state.matches.clear();
-        self.search_state.current_match_idx = 0;
+        self.list.search.active = true;
+        self.list.search.original_position = self.list.selected;
+        self.list.search.original_scroll = self.list.scroll_offset;
+        self.list.search.query.clear();
+        self.list.search.matches.clear();
+        self.list.search.current_match_idx = 0;
     }
 
     fn handle_search_key(&mut self, event: KeyEvent, entries: &[SyscallEntry]) {
@@ -920,19 +887,19 @@ impl ProcessTabState {
             KeyCode::Char('n') if ctrl => self.search_next(),
             KeyCode::Char('p') if ctrl => self.search_previous(),
             KeyCode::Char(c) if !ctrl => {
-                self.search_state.query.push(c);
+                self.list.search.query.push(c);
                 self.update_search_matches(entries, true);
             }
             KeyCode::Backspace => {
-                self.search_state.query.pop();
+                self.list.search.query.pop();
                 self.update_search_matches(entries, true);
             }
-            KeyCode::Enter => self.search_state.active = false,
+            KeyCode::Enter => self.list.search.active = false,
             KeyCode::Esc => {
-                self.selected_line = self.search_state.original_position;
-                self.scroll_offset = self.search_state.original_scroll;
-                self.search_state.active = false;
-                self.search_state.query.clear();
+                self.list.selected = self.list.search.original_position;
+                self.list.scroll_offset = self.list.search.original_scroll;
+                self.list.search.active = false;
+                self.list.search.query.clear();
                 self.update_search_matches(entries, false);
             }
             _ => {}
@@ -940,11 +907,12 @@ impl ProcessTabState {
     }
 
     fn update_search_matches(&mut self, entries: &[SyscallEntry], move_cursor: bool) {
-        self.search_state.matches.clear();
-        let query = self.search_state.query.to_lowercase();
+        self.list.search.matches.clear();
+        let query = self.list.search.query.to_lowercase();
 
         let flags: Vec<bool> = self
-            .display_lines
+            .list
+            .lines
             .iter()
             .map(|line| {
                 !query.is_empty()
@@ -954,54 +922,57 @@ impl ProcessTabState {
                         .contains(&query)
             })
             .collect();
-        for (idx, (line, is_match)) in self.display_lines.iter_mut().zip(flags).enumerate() {
+        for (idx, (line, is_match)) in self.list.lines.iter_mut().zip(flags).enumerate() {
             line.is_search_match = is_match;
             if is_match {
-                self.search_state.matches.push(idx);
+                self.list.search.matches.push(idx);
             }
         }
 
-        if self.search_state.matches.is_empty() {
+        if self.list.search.matches.is_empty() {
             return;
         }
         let match_idx = self
-            .search_state
+            .list
+            .search
             .matches
             .iter()
-            .position(|&idx| idx >= self.selected_line)
+            .position(|&idx| idx >= self.list.selected)
             .unwrap_or(0);
-        self.search_state.current_match_idx = match_idx;
+        self.list.search.current_match_idx = match_idx;
         if move_cursor {
-            self.selected_line = self.search_state.matches[match_idx];
+            self.list.selected = self.list.search.matches[match_idx];
             self.ensure_visible();
         }
     }
 
     fn search_next(&mut self) {
-        if self.search_state.matches.is_empty() {
+        if self.list.search.matches.is_empty() {
             return;
         }
-        self.search_state.current_match_idx = self
-            .search_state
+        self.list.search.current_match_idx = self
+            .list
+            .search
             .matches
             .iter()
-            .position(|&idx| idx > self.selected_line)
+            .position(|&idx| idx > self.list.selected)
             .unwrap_or(0);
-        self.selected_line = self.search_state.matches[self.search_state.current_match_idx];
+        self.list.selected = self.list.search.matches[self.list.search.current_match_idx];
         self.ensure_visible();
     }
 
     fn search_previous(&mut self) {
-        if self.search_state.matches.is_empty() {
+        if self.list.search.matches.is_empty() {
             return;
         }
-        self.search_state.current_match_idx = self
-            .search_state
+        self.list.search.current_match_idx = self
+            .list
+            .search
             .matches
             .iter()
-            .rposition(|&idx| idx < self.selected_line)
-            .unwrap_or(self.search_state.matches.len() - 1);
-        self.selected_line = self.search_state.matches[self.search_state.current_match_idx];
+            .rposition(|&idx| idx < self.list.selected)
+            .unwrap_or(self.list.search.matches.len() - 1);
+        self.list.selected = self.list.search.matches[self.list.search.current_match_idx];
         self.ensure_visible();
     }
 }
@@ -1184,9 +1155,10 @@ mod tests {
     #[test]
     fn test_display_lines_expand_and_jump() {
         let (entries, mut tab) = tab(TRACE);
-        assert_eq!(tab.display_lines.len(), 3);
+        assert_eq!(tab.list.lines.len(), 3);
         let kinds = |tab: &ProcessTabState| -> Vec<ProcessLineKind> {
-            tab.display_lines
+            tab.list
+                .lines
                 .iter()
                 .filter(|l| l.pid == 101)
                 .map(|l| l.kind)
@@ -1196,12 +1168,12 @@ mod tests {
             tab.handle_key(KeyEvent::from(code), &entries, &HashSet::new())
         };
         let selected = |tab: &ProcessTabState| {
-            let line = &tab.display_lines[tab.selected_line];
+            let line = &tab.list.lines[tab.list.selected];
             (line.pid, line.kind)
         };
 
         // Expand the child (second row); its sections start collapsed
-        tab.selected_line = 1;
+        tab.list.selected = 1;
         key(&mut tab, KeyCode::Enter);
         assert_eq!(
             kinds(&tab),
@@ -1219,9 +1191,9 @@ mod tests {
         );
 
         // Enter on the Execs header and Right on the Children header expand them
-        tab.selected_line = 1 + 3;
+        tab.list.selected = 1 + 3;
         key(&mut tab, KeyCode::Enter);
-        tab.selected_line = 1 + 10;
+        tab.list.selected = 1 + 10;
         assert_eq!(selected(&tab), (101, ProcessLineKind::ChildrenHeader));
         key(&mut tab, KeyCode::Right);
         assert_eq!(
@@ -1243,7 +1215,7 @@ mod tests {
         );
 
         // Enter on an exec line jumps to its syscall
-        tab.selected_line = 1 + 5;
+        tab.list.selected = 1 + 5;
         assert!(matches!(
             key(&mut tab, KeyCode::Enter),
             ProcessAction::JumpToEntry(3)
@@ -1262,7 +1234,7 @@ mod tests {
         // Enter on the parent line selects the parent's row
         tab.select_line(101, ProcessLineKind::Parent);
         key(&mut tab, KeyCode::Enter);
-        assert_eq!(tab.selected_line, 0);
+        assert_eq!(tab.list.selected, 0);
 
         // Left on a collapsed header collapses the process and resets its sections
         tab.select_line(101, ProcessLineKind::ChildrenHeader);
@@ -1278,7 +1250,8 @@ mod tests {
     fn test_hide_process_and_ghost_mode() {
         let (entries, mut tab) = tab(TRACE);
         let rows = |tab: &ProcessTabState| -> Vec<u32> {
-            tab.display_lines
+            tab.list
+                .lines
                 .iter()
                 .filter(|l| l.kind == ProcessLineKind::Row)
                 .map(|l| l.pid)
@@ -1299,24 +1272,24 @@ mod tests {
         };
 
         // `h` hides the selected process and moves to the next visible row
-        tab.selected_line = 1;
+        tab.list.selected = 1;
         press_h(&mut tab, &mut hidden);
         assert!(hidden.contains(&101));
         assert_eq!(rows(&tab), vec![100, 102]);
-        assert_eq!(tab.display_lines[tab.selected_line].pid, 102);
+        assert_eq!(tab.list.lines[tab.list.selected].pid, 102);
 
         // Hiding the last row moves back to the previous one
         press_h(&mut tab, &mut hidden);
         assert_eq!(rows(&tab), vec![100]);
-        assert_eq!(tab.display_lines[tab.selected_line].pid, 100);
+        assert_eq!(tab.list.lines[tab.list.selected].pid, 100);
 
         // Ghost mode shows hidden rows again, and `h` there shows the process
         tab.handle_key(KeyEvent::from(KeyCode::Char('.')), &entries, &hidden);
         assert_eq!(rows(&tab), vec![100, 101, 102]);
-        tab.selected_line = 2;
+        tab.list.selected = 2;
         press_h(&mut tab, &mut hidden);
         assert!(!hidden.contains(&102));
-        assert_eq!(tab.display_lines[tab.selected_line].pid, 102);
+        assert_eq!(tab.list.lines[tab.list.selected].pid, 102);
     }
 
     #[test]
@@ -1331,8 +1304,8 @@ mod tests {
         tab.select_line(100, ProcessLineKind::Child(0));
         tab.handle_key(KeyEvent::from(KeyCode::Enter), &entries, &hidden);
 
-        assert!(tab.show_hidden);
-        let selected = &tab.display_lines[tab.selected_line];
+        assert!(tab.list.show_hidden);
+        let selected = &tab.list.lines[tab.list.selected];
         assert_eq!((selected.pid, selected.kind), (101, ProcessLineKind::Row));
     }
 
@@ -1344,11 +1317,11 @@ mod tests {
         for c in "thread".chars() {
             tab.handle_key(KeyEvent::from(KeyCode::Char(c)), &entries, &hidden);
         }
-        assert_eq!(tab.search_state.matches, vec![2]);
-        assert_eq!(tab.selected_line, 2);
+        assert_eq!(tab.list.search.matches, vec![2]);
+        assert_eq!(tab.list.selected, 2);
 
         tab.handle_key(KeyEvent::from(KeyCode::Esc), &entries, &hidden);
-        assert_eq!(tab.selected_line, 0);
-        assert!(tab.display_lines.iter().all(|l| !l.is_search_match));
+        assert_eq!(tab.list.selected, 0);
+        assert!(tab.list.lines.iter().all(|l| !l.is_search_match));
     }
 }

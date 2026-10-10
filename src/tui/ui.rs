@@ -64,11 +64,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Tab::Processes => {
             draw_process_list(f, app, chunks[2]);
-            &app.process_tab.search_state
+            &app.process_tab.list.search
         }
         Tab::Files => {
             draw_file_list(f, app, chunks[2]);
-            &app.files_tab.search_state
+            &app.files_tab.list.search
         }
     };
 
@@ -225,7 +225,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
     // Hidden processes collapse their graph column, but only when ghost mode is off: with ghost
     // mode on, hidden entries still render (dimmed), so their lanes must stay drawn.
     let empty_hidden = std::collections::HashSet::new();
-    let graph_hidden = if app.process_tab.show_hidden {
+    let graph_hidden = if app.process_tab.list.show_hidden {
         &empty_hidden
     } else {
         &app.hidden_pids
@@ -858,22 +858,22 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
     let tab = &mut app.process_tab;
     let visible_height = area.height as usize;
-    tab.last_visible_height = visible_height;
+    tab.list.visible_height = visible_height;
 
-    if tab.selected_line >= tab.scroll_offset + visible_height {
-        tab.scroll_offset = tab.selected_line.saturating_sub(visible_height - 1);
-    } else if tab.selected_line < tab.scroll_offset {
-        tab.scroll_offset = tab.selected_line;
+    if tab.list.selected >= tab.list.scroll_offset + visible_height {
+        tab.list.scroll_offset = tab.list.selected.saturating_sub(visible_height - 1);
+    } else if tab.list.selected < tab.list.scroll_offset {
+        tab.list.scroll_offset = tab.list.selected;
     }
 
     let tab = &app.process_tab;
     let hidden_pids = &app.hidden_pids;
-    let start = tab.scroll_offset;
-    let end = (tab.scroll_offset + visible_height).min(tab.display_lines.len());
+    let start = tab.list.scroll_offset;
+    let end = (tab.list.scroll_offset + visible_height).min(tab.list.lines.len());
     let width = area.width as usize;
 
     let mut items = Vec::new();
-    for line in &tab.display_lines[start..end] {
+    for line in &tab.list.lines[start..end] {
         let content = if line.kind == ProcessLineKind::Row {
             let arrow = if tab.expanded.contains(&line.pid) {
                 "▼"
@@ -895,7 +895,7 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
                 row_style
             };
 
-            let graph_hidden = if tab.show_hidden {
+            let graph_hidden = if tab.list.show_hidden {
                 None
             } else {
                 Some(hidden_pids)
@@ -990,8 +990,8 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     let mut state = ratatui::widgets::ListState::default();
-    if tab.selected_line >= start && tab.selected_line < end {
-        state.select(Some(tab.selected_line - start));
+    if tab.list.selected >= start && tab.list.selected < end {
+        state.select(Some(tab.list.selected - start));
     }
 
     f.render_stateful_widget(list, area, &mut state);
@@ -1043,12 +1043,12 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
     app.sync_files_tab();
     let tab = &mut app.files_tab;
     let visible_height = area.height as usize;
-    tab.last_visible_height = visible_height;
+    tab.list.visible_height = visible_height;
 
-    if tab.selected_line >= tab.scroll_offset + visible_height {
-        tab.scroll_offset = tab.selected_line.saturating_sub(visible_height - 1);
-    } else if tab.selected_line < tab.scroll_offset {
-        tab.scroll_offset = tab.selected_line;
+    if tab.list.selected >= tab.list.scroll_offset + visible_height {
+        tab.list.scroll_offset = tab.list.selected.saturating_sub(visible_height - 1);
+    } else if tab.list.selected < tab.list.scroll_offset {
+        tab.list.scroll_offset = tab.list.selected;
     }
 
     let tab = &app.files_tab;
@@ -1061,12 +1061,12 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let graph = &app.process_graph;
     let pid_color = |pid: u32| graph.get_color(pid);
-    let start = tab.scroll_offset;
-    let end = (tab.scroll_offset + visible_height).min(tab.display_lines.len());
+    let start = tab.list.scroll_offset;
+    let end = (tab.list.scroll_offset + visible_height).min(tab.list.lines.len());
     let width = area.width as usize;
 
     let mut items = Vec::new();
-    for line in &tab.display_lines[start..end] {
+    for line in &tab.list.lines[start..end] {
         let arrow = |expanded: bool| if expanded { "▼" } else { "▶" };
         let prefix = match (line.kind, tab.is_expanded(line)) {
             (FileLineKind::Resource, Some(expanded)) => format!("{} ", arrow(expanded)),
@@ -1132,8 +1132,8 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     let mut state = ratatui::widgets::ListState::default();
-    if tab.selected_line >= start && tab.selected_line < end {
-        state.select(Some(tab.selected_line - start));
+    if tab.list.selected >= start && tab.list.selected < end {
+        state.select(Some(tab.list.selected - start));
     }
 
     f.render_stateful_widget(list, area, &mut state);
@@ -1147,10 +1147,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         footer_text.push_str(&format!(" | Files: {}", app.files.resources.len()));
         if !app.hidden_resources.is_empty() {
             footer_text.push_str(&format!(" | Hidden: {}", app.hidden_resources.len()));
-            if app.files_tab.show_hidden {
+            if app.files_tab.list.show_hidden {
                 footer_text.push_str(" (shown)");
             }
-        } else if app.files_tab.show_hidden {
+        } else if app.files_tab.list.show_hidden {
             footer_text.push_str(" (hidden shown)");
         }
         let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
@@ -1165,7 +1165,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         );
         if !app.hidden_pids.is_empty() {
             footer_text.push_str(&format!(" | Hidden: {}", app.hidden_pids.len()));
-            if tab.show_hidden {
+            if tab.list.show_hidden {
                 footer_text.push_str(" (shown)");
             }
         }
