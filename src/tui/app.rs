@@ -870,6 +870,16 @@ impl App {
         (x as usize) >= text_start
     }
 
+    /// Whether screen column `x` falls on the text glyphs of a row whose text starts `prefix_width`
+    /// columns into the list area. Shared by the Processes/Files click gate; `None` (no prefix
+    /// width available, e.g. an out-of-range row) is treated as not on the glyphs.
+    fn click_on_tab_text_glyphs(&self, prefix_width: Option<usize>, x: u16) -> bool {
+        let Some(prefix_width) = prefix_width else {
+            return false;
+        };
+        (x as usize) >= self.list_area.x as usize + prefix_width
+    }
+
     pub fn handle_event(&mut self, event: KeyEvent) {
         // Priority 1: Search mode
         if self.active_tab == Tab::Processes && self.process_tab.list.search.active {
@@ -1155,6 +1165,13 @@ impl App {
             }
             Tab::Processes => {
                 self.process_tab.list.selected = idx;
+                // A navigational row only follows the jump when the click is on its text glyphs;
+                // on the tree-prefix columns it just selects. Foldable rows toggle anywhere.
+                if self.process_tab.jumpable(idx)
+                    && !self.click_on_tab_text_glyphs(self.process_tab.text_start_col(idx), pos.x)
+                {
+                    return;
+                }
                 match self
                     .process_tab
                     .activate_current(&self.entries, &self.hidden_pids)
@@ -1173,6 +1190,11 @@ impl App {
             }
             Tab::Files => {
                 self.files_tab.list.selected = idx;
+                if self.files_tab.jumpable(idx)
+                    && !self.click_on_tab_text_glyphs(self.files_tab.text_start_col(idx), pos.x)
+                {
+                    return;
+                }
                 match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
                     FileAction::None => {}
                     FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
@@ -3138,6 +3160,83 @@ mod tests {
             app.active_tab,
             Tab::Files,
             "clicking the text glyphs of a resource ref should jump to the Files tab"
+        );
+    }
+
+    #[test]
+    fn files_tab_jumps_only_when_clicking_the_text_glyphs() {
+        use super::super::file_list::FileLineKind;
+        let mut app = app(FILE_TRACE);
+        with_full_list_area(&mut app);
+        key(&mut app, KeyCode::Char('3')); // Files tab
+        // Expand every resource, then expand each group header (lifetime / path accesses) so the
+        // Access rows under them surface.
+        key(&mut app, KeyCode::Char('e'));
+        app.sync_files_tab();
+        loop {
+            let group_header = (0..app.files_tab.list.len()).find(|&i| {
+                matches!(
+                    app.files_tab.list.lines[i].kind,
+                    FileLineKind::Lifetime(_) | FileLineKind::PathAccesses
+                ) && app.files_tab.is_expanded(&app.files_tab.list.lines[i]) == Some(false)
+            });
+            let Some(i) = group_header else { break };
+            app.files_tab.list.selected = i;
+            key(&mut app, KeyCode::Enter);
+            app.sync_files_tab();
+        }
+
+        // An Access row always resolves to a syscall entry, so it is a real jump target.
+        let (jump_line, prefix_width) = (0..app.files_tab.list.len())
+            .find(|&i| {
+                matches!(
+                    app.files_tab.list.lines[i].kind,
+                    FileLineKind::Access { .. }
+                ) && app.files_tab.jumpable(i)
+            })
+            .map(|i| (i, app.files_tab.text_start_col(i).unwrap()))
+            .expect("expanding everything surfaces a jumpable Access row");
+
+        // A click on the tree-prefix columns selects the row but does not jump.
+        app.handle_mouse(mouse_click(0, jump_line as u16));
+        assert_eq!(app.active_tab, Tab::Files);
+        assert_eq!(app.files_tab.list.selected, jump_line);
+
+        // A click on the text glyphs jumps to the Syscalls tab.
+        app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));
+        assert_eq!(
+            app.active_tab,
+            Tab::Syscalls,
+            "clicking the text glyphs of a Files access row should jump to the Syscalls tab"
+        );
+    }
+
+    #[test]
+    fn processes_tab_jumps_only_when_clicking_the_text_glyphs() {
+        let mut app = app(TRACE);
+        with_full_list_area(&mut app);
+        key(&mut app, KeyCode::Char('2')); // Processes tab
+
+        // Expand the first process row so its detail rows (First/Last syscall, etc.) appear.
+        app.process_tab.list.selected = 0;
+        key(&mut app, KeyCode::Enter);
+
+        let (jump_line, prefix_width) = (0..app.process_tab.list.len())
+            .find(|&i| app.process_tab.jumpable(i))
+            .map(|i| (i, app.process_tab.text_start_col(i).unwrap()))
+            .expect("an expanded process surfaces a jumpable detail row");
+
+        // A click on the tree-prefix columns selects the row but does not jump.
+        app.handle_mouse(mouse_click(0, jump_line as u16));
+        assert_eq!(app.active_tab, Tab::Processes);
+        assert_eq!(app.process_tab.list.selected, jump_line);
+
+        // A click on the text glyphs jumps to the Syscalls tab.
+        app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));
+        assert_eq!(
+            app.active_tab,
+            Tab::Syscalls,
+            "clicking the text glyphs of a process detail row should jump to the Syscalls tab"
         );
     }
 }

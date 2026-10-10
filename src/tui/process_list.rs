@@ -804,6 +804,42 @@ impl ProcessTabState {
         self.select_row(pid);
     }
 
+    /// Whether a left-click or Enter on line `idx` NAVIGATES (jumps to an entry, or moves to
+    /// another process) rather than toggling a fold or doing nothing. Drives the hover underline
+    /// and the "jump only on the text glyphs" click gate. Pure: it reads state but mutates nothing.
+    pub(super) fn jumpable(&self, idx: usize) -> bool {
+        let Some(line) = self.list.lines.get(idx) else {
+            return false;
+        };
+        match line.kind {
+            // Fold toggles / inert rows.
+            ProcessLineKind::Row
+            | ProcessLineKind::ExecsHeader
+            | ProcessLineKind::ChildrenHeader
+            | ProcessLineKind::Counts => false,
+            // Navigational rows: jump to an entry, or move to the parent/child process.
+            ProcessLineKind::Parent
+            | ProcessLineKind::StartedBy
+            | ProcessLineKind::FirstSyscall
+            | ProcessLineKind::LastSyscall
+            | ProcessLineKind::Exit
+            | ProcessLineKind::Exec(_)
+            | ProcessLineKind::Child(_) => true,
+        }
+    }
+
+    /// Column (within the list area) where line `idx`'s text glyphs begin, i.e. after the tree
+    /// prefix. The jumpable rows are plain detail lines with no arrow, so this is just the prefix
+    /// width. Returns `None` for an out-of-range index.
+    pub(super) fn text_start_col(&self, idx: usize) -> Option<usize> {
+        let line = self.list.lines.get(idx)?;
+        Some(
+            App::tree_prefix_to_string(&line.tree_prefix)
+                .chars()
+                .count(),
+        )
+    }
+
     /// Enter/Space: toggle a row, or follow a detail line to its target
     pub(super) fn activate_current(
         &mut self,

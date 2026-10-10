@@ -911,7 +911,8 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
     let width = area.width as usize;
 
     let mut rows = Vec::new();
-    for line in &tab.list.lines[start..end] {
+    for (offset, line) in tab.list.lines[start..end].iter().enumerate() {
+        let line_idx = start + offset;
         let content = if line.kind == ProcessLineKind::Row {
             let arrow = if tab.expanded.contains(&line.pid) {
                 "▼"
@@ -1016,8 +1017,8 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
         rows.push(RenderRow {
             line: content,
             is_search_match: line.is_search_match,
-            hovered: false,
-            jumpable: false,
+            hovered: app.hovered_line == Some(line_idx) && line_idx != tab.list.selected,
+            jumpable: tab.jumpable(line_idx),
         });
     }
 
@@ -1101,7 +1102,8 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
     let width = area.width as usize;
 
     let mut rows = Vec::new();
-    for line in &tab.list.lines[start..end] {
+    for (offset, line) in tab.list.lines[start..end].iter().enumerate() {
+        let line_idx = start + offset;
         let arrow = |expanded: bool| if expanded { "▼" } else { "▶" };
         let prefix = match (line.kind, tab.is_expanded(line)) {
             (FileLineKind::Resource, Some(expanded)) => format!("{} ", arrow(expanded)),
@@ -1155,8 +1157,8 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
         rows.push(RenderRow {
             line: content,
             is_search_match: line.is_search_match,
-            hovered: false,
-            jumpable: false,
+            hovered: app.hovered_line == Some(line_idx) && line_idx != tab.list.selected,
+            jumpable: tab.jumpable(line_idx),
         });
     }
 
