@@ -8,7 +8,7 @@ mod ui;
 pub use app::App;
 
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -87,10 +87,17 @@ where
         let app_ref = &mut *app;
         terminal.draw(move |f| ui::draw(f, app_ref))?;
 
-        match get_event()? {
-            Some(Event::Key(key)) => app.handle_event(key),
-            Some(Event::Mouse(mouse)) => app.handle_mouse(mouse),
-            _ => {}
+        // Process every event already queued before the next redraw. Blocking only on the first
+        // event keeps the loop idle when nothing happens, while draining the rest without blocking
+        // prevents a fast mouse drag -- which emits a flood of `Moved` events -- from backing up
+        // the input queue one redraw at a time. Consecutive moves are coalesced in get_events, so
+        // only the latest pointer position is applied.
+        for event in get_events()? {
+            match event {
+                Event::Key(key) => app.handle_event(key),
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                _ => {}
+            }
         }
 
         if app.should_quit {
@@ -135,16 +142,46 @@ where
     }
 }
 
-pub fn get_event() -> io::Result<Option<Event>> {
+/// Collect the events to process before the next redraw. Blocks up to 100ms for the first event
+/// (so an idle TUI does not spin), then drains everything already queued without blocking. Runs of
+/// consecutive mouse-move events are coalesced to the last one, since only the final pointer
+/// position matters for hover -- this stops a fast drag from flooding the loop with redraws.
+pub fn get_events() -> io::Result<Vec<Event>> {
+    let mut events = Vec::new();
+
+    // Block for the first event so the loop sleeps while nothing happens.
     if event::poll(Duration::from_millis(100))? {
-        match event::read()? {
-            // Only process key press events, not release
-            Event::Key(key) if key.kind == KeyEventKind::Press => return Ok(Some(Event::Key(key))),
-            Event::Mouse(mouse) => return Ok(Some(Event::Mouse(mouse))),
-            _ => {}
-        }
+        push_event(&mut events, event::read()?);
     }
-    Ok(None)
+
+    // Drain the rest of the queue without blocking.
+    while event::poll(Duration::from_secs(0))? {
+        push_event(&mut events, event::read()?);
+    }
+
+    Ok(events)
+}
+
+/// Append an event to the batch, dropping non-press key events and coalescing a mouse move onto a
+/// previous trailing move (only the latest pointer position is kept).
+fn push_event(events: &mut Vec<Event>, event: Event) {
+    match event {
+        // Only process key press events, not release/repeat.
+        Event::Key(key) if key.kind == KeyEventKind::Press => events.push(Event::Key(key)),
+        Event::Key(_) => {}
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
+            // Replace a trailing move so a drag collapses to its final position.
+            if let Some(Event::Mouse(last)) = events.last_mut()
+                && last.kind == MouseEventKind::Moved
+            {
+                *last = mouse;
+                return;
+            }
+            events.push(Event::Mouse(mouse));
+        }
+        Event::Mouse(mouse) => events.push(Event::Mouse(mouse)),
+        _ => {}
+    }
 }
 
 /// Open editor in foreground (blocking)
