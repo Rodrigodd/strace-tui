@@ -8,7 +8,6 @@ use crate::parser::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 /// What `toggle_current_visibility` hides
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,9 +247,10 @@ pub struct App {
     /// Area of the main list, recorded each draw so a mouse click's row can be mapped to a
     /// display-line index. Covers whichever tab's list is currently drawn.
     pub list_area: Rect,
-    /// Last left-click (tab, screen row, time), used to detect a double-click: a second click on
-    /// the same tab and row within [`DOUBLE_CLICK`] activates the row instead of only selecting it.
-    last_click: Option<(Tab, u16, Instant)>,
+    /// Display-line index currently under the mouse pointer, if any. Drives the hover highlight
+    /// and (on jumpable Syscalls-tab rows) the link-style underline. Updated on every mouse-move
+    /// and cleared when the pointer leaves the list.
+    pub hovered_line: Option<usize>,
 
     // Flags
     pub should_quit: bool,
@@ -359,7 +359,7 @@ impl App {
             tab_hitboxes: Vec::new(),
             modal_tab_hitboxes: Vec::new(),
             list_area: Rect::default(),
-            last_click: None,
+            hovered_line: None,
             should_quit: false,
             show_help: false,
             pending_editor_open: None,
@@ -771,6 +771,57 @@ impl App {
         Some((entry_idx, *r))
     }
 
+    /// For a Syscalls-tab display line, the entry a click/Enter would JUMP to, if any. A line
+    /// jumps when it is a resource reference (an argument or return value naming a file/socket) or
+    /// a split-syscall reference pointing at the other half. Foldable headers and plain lines
+    /// return `None` because they toggle or do nothing rather than jump.
+    pub(super) fn line_jump_target(&self, line_idx: usize) -> Option<usize> {
+        match self.display_lines.get(line_idx)? {
+            DisplayLine::ArgumentLine {
+                entry_idx, arg_idx, ..
+            } => self
+                .files
+                .refs(*entry_idx)
+                .iter()
+                .find(|r| r.arg_idx == Some(*arg_idx))
+                .map(|_| *entry_idx),
+            DisplayLine::ReturnValue { entry_idx, .. } => self
+                .files
+                .refs(*entry_idx)
+                .iter()
+                .find(|r| r.arg_idx.is_none())
+                .map(|_| *entry_idx),
+            DisplayLine::EntryReference { entry_idx, .. } => {
+                let entry = self.entries.get(*entry_idx)?;
+                entry.unfinished_entry_idx.or(entry.resumed_entry_idx)
+            }
+            _ => None,
+        }
+    }
+
+    /// Column width of a Syscalls-tab line's tree prefix, i.e. the first screen column of its text
+    /// glyphs. The jumpable line types all render the plain (non-header) prefix followed by their
+    /// text, so this marks where the clickable/underlined text begins.
+    fn line_prefix_width(&self, line_idx: usize) -> Option<usize> {
+        let prefix = match self.display_lines.get(line_idx)? {
+            DisplayLine::ArgumentLine { tree_prefix, .. }
+            | DisplayLine::ReturnValue { tree_prefix, .. }
+            | DisplayLine::EntryReference { tree_prefix, .. } => tree_prefix,
+            _ => return None,
+        };
+        Some(Self::tree_prefix_to_string(prefix).chars().count())
+    }
+
+    /// Whether screen column `x` falls on the text glyphs of the Syscalls-tab line at `line_idx`
+    /// (at or past the end of its tree prefix), as opposed to the prefix columns.
+    fn click_on_text_glyphs(&self, line_idx: usize, x: u16) -> bool {
+        let Some(prefix_width) = self.line_prefix_width(line_idx) else {
+            return false;
+        };
+        let text_start = self.list_area.x as usize + prefix_width;
+        (x as usize) >= text_start
+    }
+
     pub fn handle_event(&mut self, event: KeyEvent) {
         // Priority 1: Search mode
         if self.active_tab == Tab::Processes && self.process_tab.search_state.active {
@@ -949,45 +1000,73 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) {
-        if let MouseEventKind::Down(MouseButton::Left) = event.kind {
-            let pos = Position::new(event.column, event.row);
-            if self.show_filter_modal {
-                if let Some(&(_, tab)) = self
-                    .modal_tab_hitboxes
-                    .iter()
-                    .find(|(rect, _)| rect.contains(pos))
-                {
-                    self.set_filter_tab(tab);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let pos = Position::new(event.column, event.row);
+                if self.show_filter_modal {
+                    if let Some(&(_, tab)) = self
+                        .modal_tab_hitboxes
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.set_filter_tab(tab);
+                    }
+                    return;
                 }
-                return;
+                // A tab-bar click switches tabs regardless of which list is active.
+                if let Some(&(_, tab)) =
+                    self.tab_hitboxes.iter().find(|(rect, _)| rect.contains(pos))
+                {
+                    self.active_tab = tab;
+                    return;
+                }
+                // A click inside the list selects that row and activates it (toggle fold / jump),
+                // mirroring the Enter key.
+                if self.list_area.contains(pos) {
+                    self.click_list_row(pos);
+                }
             }
-            // A tab-bar click switches tabs regardless of which list is active.
-            if let Some(&(_, tab)) = self.tab_hitboxes.iter().find(|(rect, _)| rect.contains(pos)) {
-                self.active_tab = tab;
-                return;
+            MouseEventKind::Moved => {
+                let pos = Position::new(event.column, event.row);
+                self.update_hover(pos);
             }
-            // A click inside the list selects that row; a double-click on the same row then
-            // activates it (toggle fold / jump), mirroring the Enter key.
-            if self.list_area.contains(pos) {
-                self.click_list_row(pos.y);
-            }
-            return;
+            MouseEventKind::ScrollUp => self.scroll_wheel(true),
+            MouseEventKind::ScrollDown => self.scroll_wheel(false),
+            _ => {}
         }
-
-        let up = match event.kind {
-            MouseEventKind::ScrollUp => true,
-            MouseEventKind::ScrollDown => false,
-            _ => return,
-        };
-        if self.show_filter_modal {
-            // The filter modal owns its own scrolling via the keyboard; leave it alone for now.
-            return;
-        }
-        self.scroll_wheel(up);
     }
 
-    /// Scroll the active tab's viewport by a few lines, moving the selection with it so the cursor
-    /// stays at the same screen row (like PageUp/PageDown), clamped to the list ends.
+    /// Track the row under the pointer for hover highlighting. Set to the display-line index when
+    /// the pointer is over a list row, cleared otherwise. The filter modal owns its own surface,
+    /// so no hover is tracked while it is open.
+    fn update_hover(&mut self, pos: Position) {
+        let hovered = if self.show_filter_modal || !self.list_area.contains(pos) {
+            None
+        } else {
+            let (scroll_offset, len) = self.active_list_metrics();
+            row_to_index(pos.y, &self.list_area, scroll_offset, len)
+        };
+        self.hovered_line = hovered;
+    }
+
+    /// `(scroll_offset, line_count)` of whichever tab's list is currently drawn.
+    fn active_list_metrics(&self) -> (usize, usize) {
+        match self.active_tab {
+            Tab::Syscalls => (self.scroll_offset, self.display_lines.len()),
+            Tab::Processes => (
+                self.process_tab.scroll_offset,
+                self.process_tab.display_lines.len(),
+            ),
+            Tab::Files => (
+                self.files_tab.scroll_offset,
+                self.files_tab.display_lines.len(),
+            ),
+        }
+    }
+
+    /// Scroll the active tab's viewport by a few lines without changing which item is selected,
+    /// except to keep the selection within the visible window (the renderer snaps `scroll_offset`
+    /// back to the selection otherwise, so the cursor must stay inside the window).
     fn scroll_wheel(&mut self, up: bool) {
         const WHEEL_LINES: usize = 3;
         match self.active_tab {
@@ -1008,66 +1087,34 @@ impl App {
         }
     }
 
-    /// Handle a left-click at screen row `row` inside the list. A single click moves the selection
-    /// to that line; a double-click (a second click on the same tab and row within
-    /// [`DOUBLE_CLICK`]) also activates it, as if the user pressed Enter there. A click past the
-    /// last line is ignored and leaves the selection unchanged.
-    fn click_list_row(&mut self, row: u16) {
+    /// Handle a left-click at `pos` inside the list: select the clicked row, then activate it like
+    /// the Enter key. A row that would JUMP (a resource reference or a split-syscall reference)
+    /// only does so when the click lands on its text glyphs, not on the tree-prefix columns; a
+    /// foldable header toggles wherever it is clicked. A click past the last row is ignored.
+    fn click_list_row(&mut self, pos: Position) {
         let tab = self.active_tab;
         if tab == Tab::Files {
             self.sync_files_tab();
         }
-        let (scroll_offset, len) = match tab {
-            Tab::Syscalls => (self.scroll_offset, self.display_lines.len()),
-            Tab::Processes => (
-                self.process_tab.scroll_offset,
-                self.process_tab.display_lines.len(),
-            ),
-            Tab::Files => (
-                self.files_tab.scroll_offset,
-                self.files_tab.display_lines.len(),
-            ),
-        };
-        let Some(idx) = row_to_index(row, &self.list_area, scroll_offset, len) else {
-            // Click landed below the last row (empty space): keep the current selection and do
-            // not register it as a click, so it cannot complete a double-click.
-            self.last_click = None;
+        let (scroll_offset, len) = self.active_list_metrics();
+        let Some(idx) = row_to_index(pos.y, &self.list_area, scroll_offset, len) else {
             return;
         };
 
-        // Move the selection to the clicked row (single-click behavior).
         match tab {
-            Tab::Syscalls => self.selected_line = idx,
-            Tab::Processes => self.process_tab.selected_line = idx,
-            Tab::Files => self.files_tab.selected_line = idx,
-        }
-
-        // Detect a double-click: a prior click on the same tab and row within the window.
-        let now = Instant::now();
-        let double_click = matches!(
-            self.last_click,
-            Some((prev_tab, prev_row, prev_time))
-                if prev_tab == tab && prev_row == row && now.duration_since(prev_time) <= DOUBLE_CLICK
-        );
-        // A completed double-click resets the state so a third click starts fresh; a single click
-        // records itself as the potential first half of a double-click.
-        self.last_click = if double_click {
-            None
-        } else {
-            Some((tab, row, now))
-        };
-
-        if double_click {
-            self.activate_clicked_row(tab);
-        }
-    }
-
-    /// Activate the currently selected row of `tab`, dispatching to the same toggle/jump paths the
-    /// Enter key uses.
-    fn activate_clicked_row(&mut self, tab: Tab) {
-        match tab {
-            Tab::Syscalls => self.toggle_current_line(),
+            Tab::Syscalls => {
+                self.selected_line = idx;
+                // A jumpable row only jumps when the click is on its text glyphs. Other rows
+                // (headers) toggle regardless of column.
+                if self.line_jump_target(idx).is_some()
+                    && !self.click_on_text_glyphs(idx, pos.x)
+                {
+                    return;
+                }
+                self.toggle_current_line();
+            }
             Tab::Processes => {
+                self.process_tab.selected_line = idx;
                 match self
                     .process_tab
                     .activate_current(&self.entries, &self.hidden_pids)
@@ -1084,18 +1131,21 @@ impl App {
                     }
                 }
             }
-            Tab::Files => match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
-                FileAction::None => {}
-                FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
-                FileAction::ToggleHidden(resource) => {
-                    let hidden = !self.hidden_resources.contains(&resource);
-                    self.set_resource_hidden(resource, hidden);
+            Tab::Files => {
+                self.files_tab.selected_line = idx;
+                match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
+                    FileAction::None => {}
+                    FileAction::JumpToEntry(idx) => self.jump_to_entry(idx),
+                    FileAction::ToggleHidden(resource) => {
+                        let hidden = !self.hidden_resources.contains(&resource);
+                        self.set_resource_hidden(resource, hidden);
+                    }
+                    FileAction::OpenFilterModal => {
+                        self.open_filter_modal();
+                        self.set_filter_tab(FilterTab::Files);
+                    }
                 }
-                FileAction::OpenFilterModal => {
-                    self.open_filter_modal();
-                    self.set_filter_tab(FilterTab::Files);
-                }
-            },
+            }
         }
     }
 
@@ -2673,9 +2723,6 @@ impl App {
     }
 }
 
-/// Maximum time between two left-clicks on the same list row for them to count as a double-click.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-
 /// Map a screen `row` to a display-line index, given the list `area`, the current `scroll_offset`,
 /// and the number of lines. Returns `None` when the row is outside the list or past the last line.
 fn row_to_index(row: u16, area: &Rect, scroll_offset: usize, len: usize) -> Option<usize> {
@@ -2686,10 +2733,9 @@ fn row_to_index(row: u16, area: &Rect, scroll_offset: usize, len: usize) -> Opti
     (idx < len).then_some(idx)
 }
 
-/// Scroll a viewport by `amount` lines in the `up` direction, moving `selected` by the same amount
-/// so the cursor stays at the same screen row (matching PageUp/PageDown and Ctrl-U/Ctrl-D). The
-/// selection is then clamped to the visible window, which also handles the ends of the list where
-/// the viewport can no longer move but the cursor still can.
+/// Scroll a viewport by `amount` lines in the `up` direction, nudging `selected` only as far as
+/// needed to keep it inside the visible window. The renderer snaps `scroll_offset` back to
+/// `selected` when the selection leaves the window, so the cursor must stay inside the window.
 pub(super) fn scroll_viewport(
     scroll_offset: &mut usize,
     selected: &mut usize,
@@ -2704,10 +2750,8 @@ pub(super) fn scroll_viewport(
     let max_scroll = len.saturating_sub(height);
     if up {
         *scroll_offset = scroll_offset.saturating_sub(amount);
-        *selected = selected.saturating_sub(amount);
     } else {
         *scroll_offset = (*scroll_offset + amount).min(max_scroll);
-        *selected = (*selected + amount).min(len - 1);
     }
     let last_visible = (*scroll_offset + height).min(len).saturating_sub(1);
     *selected = (*selected).clamp(*scroll_offset, last_visible);
@@ -2737,11 +2781,21 @@ mod tests {
         app.handle_event(KeyEvent::from(code));
     }
 
-    /// A left-button-down mouse event at column 0 of screen `row`.
-    fn mouse_click(row: u16) -> MouseEvent {
+    /// A left-button-down mouse event at `(col, row)`.
+    fn mouse_click(col: u16, row: u16) -> MouseEvent {
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 0,
+            column: col,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    /// A mouse-move event at `(col, row)`.
+    fn mouse_move(col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
             row,
             modifiers: KeyModifiers::empty(),
         }
@@ -2929,39 +2983,44 @@ mod tests {
     }
 
     #[test]
-    fn scroll_viewport_down_moves_selection_with_the_window() {
+    fn scroll_viewport_down_moves_window_and_keeps_selection_visible() {
         let (mut scroll, mut sel) = (0usize, 0usize);
-        // 100 lines, window of 10, scroll down 3: both the window and the cursor move by 3, so the
-        // selection stays on the same screen row.
+        // 100 lines, window of 10, scroll down 3. The viewport moves; the selection stays put
+        // until it would leave the window, then is nudged to the first visible row.
         scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 3);
         assert_eq!(scroll, 3);
-        assert_eq!(sel, 3);
+        assert_eq!(sel, 3); // was 0, off the top of 3..=12, clamped up to 3
     }
 
     #[test]
-    fn scroll_viewport_up_moves_selection_with_the_window() {
+    fn scroll_viewport_up_keeps_selection_visible() {
         let (mut scroll, mut sel) = (20usize, 29usize);
-        // Cursor is on the last visible row (29, window 20..=29); scrolling up 3 moves both by 3,
-        // keeping it on the last visible row of the new window (17..=26).
         scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
         assert_eq!(scroll, 17);
-        assert_eq!(sel, 26);
+        assert_eq!(sel, 26); // 29 was below the new window 17..=26, clamped to the last row
     }
 
     #[test]
-    fn scroll_viewport_clamps_cursor_when_window_cannot_move() {
-        // Already at the top: scrolling up pins the window but the cursor still rises to row 0.
+    fn scroll_viewport_leaves_selection_alone_when_it_stays_visible() {
+        // Selection in the middle of the window: a scroll that keeps it visible must not move it.
+        let (mut scroll, mut sel) = (20usize, 25usize);
+        scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 3);
+        assert_eq!(scroll, 23);
+        assert_eq!(sel, 25); // still inside 23..=32, untouched
+    }
+
+    #[test]
+    fn scroll_viewport_clamps_at_the_ends() {
+        // Already at the top: scrolling up cannot move the window and leaves a visible cursor be.
         let (mut scroll, mut sel) = (0usize, 5usize);
         scroll_viewport(&mut scroll, &mut sel, 100, 10, true, 3);
-        assert_eq!(scroll, 0);
-        assert_eq!(sel, 2); // moved up 3 from 5
+        assert_eq!((scroll, sel), (0, 5));
 
-        // Near the bottom: scroll_offset cannot exceed len - height, but the cursor keeps moving
-        // down within the clamped window.
-        let (mut scroll, mut sel) = (88usize, 90usize);
+        // Near the bottom: scroll_offset cannot exceed len - height.
+        let (mut scroll, mut sel) = (88usize, 95usize);
         scroll_viewport(&mut scroll, &mut sel, 100, 10, false, 5);
         assert_eq!(scroll, 90); // 100 - 10
-        assert_eq!(sel, 95); // moved down 5 from 90, inside window 90..=99
+        assert_eq!(sel, 95); // still inside the window 90..=99
     }
 
     #[test]
@@ -2970,8 +3029,7 @@ mod tests {
         scroll_viewport(&mut scroll, &mut sel, 0, 10, false, 3); // empty
         assert_eq!((scroll, sel), (0, 0));
         scroll_viewport(&mut scroll, &mut sel, 5, 10, false, 3); // fewer lines than window
-        assert_eq!(scroll, 0); // max_scroll is 0
-        assert_eq!(sel, 3); // cursor still advances within the short list
+        assert_eq!((scroll, sel), (0, 0)); // max_scroll is 0, selection stays visible
     }
 
     /// The list area starts at the very top so a screen row equals a display-line index
@@ -2981,54 +3039,22 @@ mod tests {
     }
 
     #[test]
-    fn single_click_selects_without_activating() {
-        let mut app = app(TRACE);
-        with_full_list_area(&mut app);
-        assert!(app.expanded_items.is_empty());
-
-        // Row 1 is the second syscall header (fork). One click only moves the selection.
-        app.handle_mouse(mouse_click(1));
-        assert_eq!(app.selected_line, 1);
-        assert!(
-            app.expanded_items.is_empty(),
-            "a single click must not toggle the fold"
-        );
-    }
-
-    #[test]
-    fn double_click_activates_the_selected_row() {
+    fn single_click_selects_and_activates_a_header() {
         let mut app = app(TRACE);
         with_full_list_area(&mut app);
         let entry_idx = app.display_lines[1].entry_idx();
 
-        // Two clicks on the same row within the window toggle the fold like Enter.
-        app.handle_mouse(mouse_click(1));
-        app.handle_mouse(mouse_click(1));
-        assert!(
-            app.expanded_items.contains(&entry_idx),
-            "a double click should expand the header"
-        );
-
-        // A third click starts a fresh selection and does not re-toggle on its own.
-        app.handle_mouse(mouse_click(1));
-        assert!(
-            app.expanded_items.contains(&entry_idx),
-            "a lone click after a double click must not toggle"
-        );
-    }
-
-    #[test]
-    fn clicks_on_different_rows_do_not_form_a_double_click() {
-        let mut app = app(TRACE);
-        with_full_list_area(&mut app);
-
-        app.handle_mouse(mouse_click(0));
-        app.handle_mouse(mouse_click(1)); // different row -> only selects
+        // One click on a foldable header both selects and toggles it, like Enter.
+        app.handle_mouse(mouse_click(0, 1));
         assert_eq!(app.selected_line, 1);
         assert!(
-            app.expanded_items.is_empty(),
-            "clicks on different rows must not activate either"
+            app.expanded_items.contains(&entry_idx),
+            "a single click should expand the header"
         );
+
+        // Clicking it again collapses it.
+        app.handle_mouse(mouse_click(0, 1));
+        assert!(!app.expanded_items.contains(&entry_idx));
     }
 
     #[test]
@@ -3038,7 +3064,62 @@ mod tests {
         app.selected_line = 2;
 
         // TRACE has 5 entries (display lines 0..=4); row 20 is empty space.
-        app.handle_mouse(mouse_click(20));
+        app.handle_mouse(mouse_click(0, 20));
         assert_eq!(app.selected_line, 2, "an empty-space click changes nothing");
+    }
+
+    #[test]
+    fn hover_tracks_the_row_under_the_pointer() {
+        let mut app = app(TRACE);
+        with_full_list_area(&mut app);
+
+        app.handle_mouse(mouse_move(10, 2));
+        assert_eq!(app.hovered_line, Some(2));
+
+        // Moving onto empty space clears the hover.
+        app.handle_mouse(mouse_move(10, 30));
+        assert_eq!(app.hovered_line, None);
+    }
+
+    #[test]
+    fn jumpable_row_jumps_only_when_clicking_the_text_glyphs() {
+        // Build a trace whose open() names a file, so its argument line is a jumpable resource ref.
+        let trace = &[r#"1 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3</etc/passwd>"#];
+        let mut app = app(trace);
+        with_full_list_area(&mut app);
+
+        // Expand the syscall and its arguments to surface the ArgumentLine.
+        app.selected_line = 0;
+        key(&mut app, KeyCode::Enter); // expand syscall
+        let args_line = app
+            .display_lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::ArgumentsHeader { .. }))
+            .expect("arguments header present");
+        app.selected_line = args_line;
+        key(&mut app, KeyCode::Enter); // expand arguments
+
+        // Find a jumpable argument line and its text-start column.
+        let (jump_line, prefix_width) = app
+            .display_lines
+            .iter()
+            .enumerate()
+            .find_map(|(i, _)| app.line_jump_target(i).map(|_| (i, app.line_prefix_width(i))))
+            .map(|(i, w)| (i, w.unwrap()))
+            .expect("a jumpable argument/return line exists");
+
+        // A click on the tree-prefix columns does not jump: it selects the row but stays on the
+        // Syscalls tab.
+        app.handle_mouse(mouse_click(0, jump_line as u16));
+        assert_eq!(app.active_tab, Tab::Syscalls);
+        assert_eq!(app.selected_line, jump_line);
+
+        // A click on the text glyphs jumps to the Files tab.
+        app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));
+        assert_eq!(
+            app.active_tab,
+            Tab::Files,
+            "clicking the text glyphs of a resource ref should jump to the Files tab"
+        );
     }
 }

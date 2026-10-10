@@ -11,6 +11,30 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
 };
 
+/// Background for the row under the mouse pointer: dimmer than the selected-row cursor
+/// (`Color::DarkGray`) so the cursor stays visually dominant where the two overlap.
+const HOVER_BG: Color = Color::Rgb(45, 45, 45);
+
+/// Add an underline to every span after the first (the tree-prefix span) of a rendered line,
+/// leaving the prefix untouched. Used to give a jumpable row's text glyphs a link affordance on
+/// hover. Jumpable lines render as `[prefix, text...]`, so skipping span 0 skips the prefix.
+fn underline_text_glyphs(line: Line<'_>) -> Line<'_> {
+    let spans = line
+        .spans
+        .into_iter()
+        .enumerate()
+        .map(|(i, span)| {
+            if i == 0 {
+                span
+            } else {
+                let style = span.style.add_modifier(Modifier::UNDERLINED);
+                Span::styled(span.content, style)
+            }
+        })
+        .collect::<Vec<_>>();
+    Line::from(spans)
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -784,13 +808,32 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             } => *is_search_match,
         };
 
+        // Hover: underline the text glyphs (every span after the tree-prefix span) of a jumpable
+        // Syscalls-tab row under the pointer, as a link affordance. The selected row is excluded so
+        // the cursor styling wins where the two overlap.
+        let hovered = app.hovered_line == Some(line_idx) && line_idx != app.selected_line;
+        let line_content = if hovered
+            && app.active_tab == super::app::Tab::Syscalls
+            && app.line_jump_target(line_idx).is_some()
+        {
+            underline_text_glyphs(line_content)
+        } else {
+            line_content
+        };
+
         // Apply search highlight style
-        let item = if is_search_match {
+        let mut item = if is_search_match {
             // Darker yellow for other matches
             ListItem::new(line_content).style(Style::default().bg(Color::Rgb(60, 60, 0)))
         } else {
             ListItem::new(line_content)
         };
+
+        // Hover background: a dimmer bg than the selected-row cursor. The cursor wins where they
+        // overlap, so the selected row keeps `highlight_style` untouched.
+        if hovered {
+            item = item.style(Style::default().bg(HOVER_BG));
+        }
 
         items.push(item);
     }
@@ -1261,8 +1304,8 @@ fn draw_help(f: &mut Frame) {
             Style::default().add_modifier(Modifier::UNDERLINED),
         )),
         Line::from("  Wheel       Scroll the list"),
-        Line::from("  Click       Select a row"),
-        Line::from("  Dbl-click   Toggle/jump (like Enter)"),
+        Line::from("  Click       Select + toggle/jump"),
+        Line::from("  Hover       Highlight; underline links"),
         Line::from(""),
         Line::from(Span::styled(
             "Press ? or Esc to close help",

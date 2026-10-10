@@ -565,8 +565,7 @@ impl FileTabState {
         }
     }
 
-    /// Mouse-wheel viewport scroll: move the window by `amount` lines, keeping the cursor at the
-    /// same screen row (clamped to the list ends).
+    /// Mouse-wheel viewport scroll: move the window by `amount` lines, keeping the selection in view.
     pub(super) fn scroll_wheel(&mut self, up: bool, amount: usize) {
         super::app::scroll_viewport(
             &mut self.scroll_offset,
