@@ -1647,14 +1647,13 @@ impl App {
                     self.rebuild_display_lines();
                     // Already on header, no need to move
                 } else {
-                    // Arguments already collapsed, collapse the parent syscall
+                    // Arguments already collapsed, collapse the parent syscall. Keep the other
+                    // inner fold state (backtrace) so re-expanding restores it.
                     log::debug!(
                         "Arguments {} already collapsed, collapsing parent syscall",
                         idx
                     );
                     self.syscall_tab.expanded_items.remove(&idx);
-                    self.syscall_tab.expanded_arguments.remove(&idx);
-                    self.syscall_tab.expanded_backtraces.remove(&idx);
                     self.rebuild_display_lines();
 
                     // Move cursor to SyscallHeader
@@ -1672,14 +1671,13 @@ impl App {
                     self.rebuild_display_lines();
                     // Already on header, no need to move
                 } else {
-                    // Backtrace already collapsed, collapse the parent syscall
+                    // Backtrace already collapsed, collapse the parent syscall. Keep the other
+                    // inner fold state (arguments) so re-expanding restores it.
                     log::debug!(
                         "Backtrace {} already collapsed, collapsing parent syscall",
                         idx
                     );
                     self.syscall_tab.expanded_items.remove(&idx);
-                    self.syscall_tab.expanded_arguments.remove(&idx);
-                    self.syscall_tab.expanded_backtraces.remove(&idx);
                     self.rebuild_display_lines();
 
                     // Move cursor to SyscallHeader
@@ -1695,11 +1693,11 @@ impl App {
             | DisplayLine::Signal { entry_idx, .. }
             | DisplayLine::Exit { entry_idx, .. }
             | DisplayLine::EntryReference { entry_idx, .. } => {
-                // On syscall header or other top-level items -> collapse entire syscall
+                // On syscall header or other top-level items -> collapse the whole syscall. Only
+                // remove the outer fold; keep expanded_arguments / expanded_backtraces so a later
+                // re-expand restores the inner folds exactly as they were.
                 let idx = *entry_idx;
                 self.syscall_tab.expanded_items.remove(&idx);
-                self.syscall_tab.expanded_arguments.remove(&idx);
-                self.syscall_tab.expanded_backtraces.remove(&idx);
                 self.rebuild_display_lines();
 
                 // Move cursor to SyscallHeader
@@ -3251,6 +3249,59 @@ mod tests {
         assert_eq!(
             app.syscall_tab.list.selected, bt_child,
             "second re-expand restores the earlier (inner) collapse's cursor"
+        );
+    }
+
+    #[test]
+    fn collapsing_outer_from_below_inner_keeps_inner_expanded_and_cursor() {
+        // openat has an expandable arguments block and a return-value row below it.
+        let trace = &[r#"1 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3</etc/passwd>"#];
+        let mut app = app(trace);
+        with_full_list_area(&mut app);
+
+        // Expand the syscall, then expand its arguments (the INNER fold).
+        app.syscall_tab.list.selected = 0;
+        key(&mut app, KeyCode::Enter); // expand syscall
+        let args_header = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::ArgumentsHeader { .. }))
+            .expect("arguments header");
+        app.syscall_tab.list.selected = args_header;
+        key(&mut app, KeyCode::Right); // expand arguments
+        assert!(
+            app.syscall_tab.expanded_arguments.contains(&0),
+            "arguments expanded"
+        );
+
+        // Move the cursor to a row BELOW the inner arguments block (the return value).
+        let ret_line = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::ReturnValue { .. }))
+            .expect("return value row below the arguments");
+        app.syscall_tab.list.selected = ret_line;
+
+        // Collapse the OUTER syscall from that row (Left), then re-expand (Right).
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Right);
+
+        // The inner arguments fold must come back EXPANDED, not collapsed...
+        assert!(
+            app.syscall_tab.expanded_arguments.contains(&0),
+            "re-expanding the outer syscall must restore the inner arguments fold"
+        );
+        // ...and the cursor must land back on the return-value row, not a shifted line.
+        assert!(
+            matches!(
+                app.syscall_tab.list.lines[app.syscall_tab.list.selected],
+                DisplayLine::ReturnValue { .. }
+            ),
+            "cursor should return to the return-value row it was on"
         );
     }
 }
