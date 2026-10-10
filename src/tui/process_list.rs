@@ -435,6 +435,8 @@ impl ProcessTabState {
         if !self.list.search.query.is_empty() {
             self.update_search_matches(entries, false);
         }
+
+        self.list.note_rebuild();
     }
 
     fn row_line(&self, pid: u32) -> Option<usize> {
@@ -491,6 +493,9 @@ impl ProcessTabState {
         let Some(line) = self.selected().cloned() else {
             return;
         };
+        // Remember the cursor + scroll so a later Right re-expand of this fold returns here.
+        let saved_line = self.list.selected;
+        let saved_scroll = self.list.scroll_offset;
         let pid = line.pid;
         let header = match line.kind {
             ProcessLineKind::Exec(_) => Some(ProcessLineKind::ExecsHeader),
@@ -512,6 +517,7 @@ impl ProcessTabState {
             self.rebuild_display_lines(entries, hidden_pids);
             self.select_row(pid);
         }
+        self.list.push_fold(saved_line, saved_scroll);
     }
 
     /// Right: expand the selected section header, or the selected process
@@ -525,6 +531,11 @@ impl ProcessTabState {
         };
         if changed {
             self.rebuild_display_lines(entries, hidden_pids);
+            // Restore the cursor saved by the matching Left collapse, if still valid.
+            if let Some((line, scroll)) = self.list.pop_fold() {
+                self.list.selected = line;
+                self.list.scroll_offset = scroll;
+            }
         }
     }
 
@@ -741,6 +752,11 @@ impl ProcessTabState {
         }
 
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+        // Only the Left/Right collapse-reexpand pair preserves the fold cursor stack; any other
+        // key (navigation, Enter, expand/collapse-all, hide, ghost) invalidates it.
+        if !matches!(event.code, KeyCode::Left | KeyCode::Right) {
+            self.list.clear_folds();
+        }
         match event.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.list.selected = self.list.selected.saturating_sub(1);
@@ -1280,6 +1296,42 @@ mod tests {
         assert_eq!(selected(&tab), (101, ProcessLineKind::Row));
         key(&mut tab, KeyCode::Right);
         assert!(!kinds(&tab).contains(&ProcessLineKind::Child(0)));
+    }
+
+    #[test]
+    fn left_then_right_restores_the_cursor() {
+        let (entries, mut tab) = tab(TRACE);
+        tab.list.visible_height = 40;
+        let key = |tab: &mut ProcessTabState, code: KeyCode| {
+            tab.handle_key(KeyEvent::from(code), &entries, &HashSet::new());
+        };
+
+        // Expand process 101's row and its Execs section so Exec child rows appear.
+        tab.select_row(101);
+        key(&mut tab, KeyCode::Right); // expand the process
+        tab.select_line(101, ProcessLineKind::ExecsHeader);
+        key(&mut tab, KeyCode::Right); // expand the Execs section
+
+        // Sit the cursor on an Exec child row.
+        tab.select_line(101, ProcessLineKind::Exec(1));
+        let child = tab.list.selected;
+        let child_kind = tab.list.lines[child].kind;
+
+        // Left collapses the Execs section (cursor jumps to the header); Right re-expands and
+        // returns the cursor to the Exec child it was on.
+        key(&mut tab, KeyCode::Left);
+        assert_ne!(tab.list.lines[tab.list.selected].kind, child_kind);
+        key(&mut tab, KeyCode::Right);
+        assert_eq!(
+            tab.list.lines[tab.list.selected].kind, child_kind,
+            "re-expanding restores the cursor to the collapsed Exec child row"
+        );
+
+        // Consume-on-use: moving then expanding again does not jump back.
+        key(&mut tab, KeyCode::Up);
+        let moved = tab.list.selected;
+        key(&mut tab, KeyCode::Right);
+        assert_eq!(tab.list.selected, moved);
     }
 
     #[test]
