@@ -271,8 +271,10 @@ fn parse_resumed_line(pid: u32, timestamp: String, input: &str) -> ParseResult<S
         let after_resumed = &input[pos + 8..].trim_start();
 
         let ret_part = if let Some(ret_start) = after_resumed.find(") = ") {
-            // Everything before ") = " is the resumed arguments
-            let args_part = &after_resumed[..ret_start + 1];
+            // Everything before the ")" that closes the call is the resumed arguments. Exclude the
+            // paren itself so a resumed entry's `arguments` matches the non-resumed form (which
+            // also strips the closing paren) — otherwise an orphan resumed line keeps a stray ")".
+            let args_part = &after_resumed[..ret_start];
             entry.arguments = args_part.trim().to_string();
 
             Some(&after_resumed[ret_start + 1..])
@@ -572,12 +574,25 @@ mod tests {
         assert_eq!(entry.pid, 24982);
         assert_eq!(entry.timestamp, "12:58:40");
         assert_eq!(entry.syscall_name, "wait4");
+        // The resumed arguments exclude the ")" that closes the call, matching the non-resumed
+        // form.
         assert_eq!(
             entry.arguments,
-            ", [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL)"
+            ", [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL"
         );
         assert_eq!(entry.return_value, Some("24983".to_string()));
         assert!(entry.is_resumed);
+    }
+
+    #[test]
+    fn test_resumed_arguments_exclude_closing_paren() {
+        // An orphan resumed line (no matching <unfinished> half, so it never goes through
+        // merge_arguments) must not keep the ")" that closes the call.
+        let line = r#"100 10:00:00.1 <... read resumed> "data", 10) = 10"#;
+        let entry = parse_strace_line(line).unwrap();
+        assert_eq!(entry.syscall_name, "read");
+        assert_eq!(entry.arguments, r#""data", 10"#);
+        assert_eq!(entry.return_value, Some("10".to_string()));
     }
 
     #[test]
