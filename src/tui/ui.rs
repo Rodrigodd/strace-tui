@@ -62,35 +62,52 @@ fn text_glyph_span(line: &Line<'_>) -> (u16, u16) {
     (start, end)
 }
 
-/// Render one tab's visible rows into `area`, applying the styling shared by all three tabs:
-/// per-row search highlight, hover background (dimmer than the cursor; the cursor wins on the
-/// selected row, which is never marked `hovered`), the jump-link underline on a hovered jumpable
-/// row's text glyphs, and the selected-row highlight via `ListState`. `selected` / `scroll_offset`
-/// come from the tab's [`ListState`]; `visible_start` is the index of the first rendered row.
-/// Returns the clickable text span of each jumpable row (columns relative to `area.x`), so the
-/// click gate can match the underline exactly.
-fn render_list(
-    f: &mut Frame,
-    area: Rect,
-    rows: Vec<RenderRow>,
+/// Viewport and pointer state for [`render_list`], grouped to keep the call small. `selected` /
+/// `scroll_offset` come from the tab's [`ListState`]; `visible_start`..`visible_end` is the drawn
+/// slice; `hovered_col` is the pointer's screen column (same frame as the list area's `x`) while it
+/// is over the list, used to show the jump-link underline only when the pointer is directly over a
+/// row's text glyphs.
+struct ListView {
     selected: usize,
     scroll_offset: usize,
     visible_start: usize,
     visible_end: usize,
-) -> Vec<JumpHitbox> {
+    hovered_col: Option<u16>,
+}
+
+/// Render one tab's visible rows into `area`, applying the styling shared by all three tabs:
+/// per-row search highlight, hover background (dimmer than the cursor; the cursor wins on the
+/// selected row, which is never marked `hovered`), the jump-link underline on a hovered jumpable
+/// row's text glyphs, and the selected-row highlight via `ListState`.
+/// Returns the clickable text span of each jumpable row (columns relative to `area.x`), so the
+/// click gate can match the underline exactly.
+fn render_list(f: &mut Frame, area: Rect, rows: Vec<RenderRow>, view: ListView) -> Vec<JumpHitbox> {
+    let ListView {
+        selected,
+        scroll_offset,
+        visible_start,
+        visible_end,
+        hovered_col,
+    } = view;
     let mut hitboxes = Vec::new();
     let items: Vec<ListItem> = rows
         .into_iter()
         .map(|row| {
-            if row.jumpable {
-                let (start, end) = text_glyph_span(&row.line);
+            let glyph_span = row.jumpable.then(|| text_glyph_span(&row.line));
+            if let Some((start, end)) = glyph_span {
                 hitboxes.push(JumpHitbox {
                     line_idx: row.line_idx,
                     start_col: area.x + start,
                     end_col: area.x + end,
                 });
             }
-            let line = if row.hovered && row.jumpable {
+            // Underline only when the pointer is on this row AND directly over its text glyphs,
+            // so the link affordance covers exactly the span a click jumps on.
+            let underline = row.hovered
+                && glyph_span.is_some_and(|(start, end)| {
+                    hovered_col.is_some_and(|c| c >= area.x + start && c < area.x + end)
+                });
+            let line = if underline {
                 underline_text_glyphs(row.line)
             } else {
                 row.line
@@ -912,10 +929,13 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
         f,
         area,
         rows,
-        app.syscall_tab.list.selected,
-        app.syscall_tab.list.scroll_offset,
-        start,
-        end,
+        ListView {
+            selected: app.syscall_tab.list.selected,
+            scroll_offset: app.syscall_tab.list.scroll_offset,
+            visible_start: start,
+            visible_end: end,
+            hovered_col: app.hovered_col,
+        },
     );
 }
 
@@ -1051,7 +1071,18 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     let selected = tab.list.selected;
     let scroll_offset = tab.list.scroll_offset;
-    app.jump_hitboxes = render_list(f, area, rows, selected, scroll_offset, start, end);
+    app.jump_hitboxes = render_list(
+        f,
+        area,
+        rows,
+        ListView {
+            selected,
+            scroll_offset,
+            visible_start: start,
+            visible_end: end,
+            hovered_col: app.hovered_col,
+        },
+    );
 }
 
 /// `  → name` for each resource an argument (or the return value, for `None`) refers to
@@ -1186,7 +1217,18 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     let selected = tab.list.selected;
     let scroll_offset = tab.list.scroll_offset;
-    app.jump_hitboxes = render_list(f, area, rows, selected, scroll_offset, start, end);
+    app.jump_hitboxes = render_list(
+        f,
+        area,
+        rows,
+        ListView {
+            selected,
+            scroll_offset,
+            visible_start: start,
+            visible_end: end,
+            hovered_col: app.hovered_col,
+        },
+    );
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {

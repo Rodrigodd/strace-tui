@@ -274,10 +274,15 @@ pub struct App {
     /// Area of the main list, recorded each draw so a mouse click's row can be mapped to a
     /// display-line index. Covers whichever tab's list is currently drawn.
     pub list_area: Rect,
-    /// Display-line index currently under the mouse pointer, if any. Drives the hover highlight
-    /// and (on jumpable Syscalls-tab rows) the link-style underline. Updated on every mouse-move
-    /// and cleared when the pointer leaves the list.
+    /// Display-line index currently under the mouse pointer, if any. Drives the hover-row
+    /// background highlight. Updated on every mouse-move and cleared when the pointer leaves the
+    /// list.
     pub hovered_line: Option<usize>,
+    /// Screen column of the mouse pointer while it is over a list row, if any (absolute, same
+    /// frame of reference as `list_area.x`). Gates the jump-link underline so it shows only when
+    /// the pointer is directly over a jumpable row's text glyphs — the same span a click jumps on
+    /// — rather than anywhere on the row. Cleared when the pointer leaves the list.
+    pub hovered_col: Option<u16>,
     /// Clickable text span of each jumpable row drawn this frame, in columns relative to
     /// `list_area.x`. A jump fires only when the click lands inside this half-open range, which is
     /// exactly the span the hover underline covers (the row's text glyphs, not the tree-prefix
@@ -382,6 +387,7 @@ impl App {
             modal_tab_hitboxes: Vec::new(),
             list_area: Rect::default(),
             hovered_line: None,
+            hovered_col: None,
             jump_hitboxes: Vec::new(),
             should_quit: false,
             show_help: false,
@@ -1097,6 +1103,7 @@ impl App {
             let (scroll_offset, len) = self.active_list_metrics();
             row_to_index(pos.y, &self.list_area, scroll_offset, len)
         };
+        self.hovered_col = hovered.map(|_| pos.x);
         self.hovered_line = hovered;
     }
 
@@ -3079,6 +3086,77 @@ mod tests {
             app.active_tab,
             Tab::Files,
             "clicking the text glyphs of a resource ref should jump to the Files tab"
+        );
+    }
+
+    /// Render a frame and return whether the cell at `(col, screen_row)` carries the UNDERLINED
+    /// modifier. Used to assert the hover link affordance covers exactly the clickable span.
+    fn cell_underlined(app: &mut App, col: u16, screen_row: u16) -> bool {
+        use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+        let backend = TestBackend::new(80, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::super::ui::draw(f, app)).unwrap();
+        terminal.backend().buffer()[(col, screen_row)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    }
+
+    #[test]
+    fn jumpable_row_underlines_only_the_hovered_text_glyphs() {
+        // openat naming a file -> its argument line is a jumpable resource ref.
+        let trace = &[r#"1 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3</etc/passwd>"#];
+        let mut app = app(trace);
+        with_full_list_area(&mut app);
+
+        app.syscall_tab.list.selected = 0;
+        key(&mut app, KeyCode::Enter); // expand syscall
+        let args_line = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::ArgumentsHeader { .. }))
+            .expect("arguments header present");
+        app.syscall_tab.list.selected = args_line;
+        key(&mut app, KeyCode::Enter); // expand arguments
+
+        render(&mut app);
+        let (jump_line, start_col, end_col) = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(i, _)| {
+                app.line_jump_target(i)
+                    .and_then(|_| jump_span(&app, i).map(|(s, e)| (i, s, e)))
+            })
+            .expect("a jumpable argument/return line exists");
+        let row = screen_row(&app, jump_line);
+
+        // Hover directly over a text glyph: the text is underlined, the prefix is not.
+        app.handle_mouse(mouse_move(start_col, row));
+        assert!(
+            cell_underlined(&mut app, start_col, row),
+            "hovering a text glyph underlines it"
+        );
+        assert!(
+            !cell_underlined(&mut app, start_col - 1, row),
+            "the tree prefix is never underlined"
+        );
+
+        // Hover on the tree-prefix columns: nothing underlined, even though the row is hovered.
+        app.handle_mouse(mouse_move(start_col - 1, row));
+        assert!(
+            !cell_underlined(&mut app, start_col, row),
+            "hovering the prefix must not underline the text"
+        );
+
+        // Hover in the blank padding past the text end: nothing underlined.
+        app.handle_mouse(mouse_move(end_col, row));
+        assert!(
+            !cell_underlined(&mut app, start_col, row),
+            "hovering past the text end must not underline the text"
         );
     }
 
