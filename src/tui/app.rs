@@ -3161,6 +3161,72 @@ mod tests {
     }
 
     #[test]
+    fn process_rows_align_pid_column_when_a_process_has_no_syscall() {
+        use super::super::process_list::ProcessLineKind;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // pid 100 makes a syscall (has a first-syscall timestamp); pid 101 is cloned by 100 but
+        // only receives a signal and exits, so it has no own syscall and no timestamp.
+        let trace = &[
+            r#"100 10:00:00.000001 clone(child_stack=NULL, flags=SIGCHLD) = 101"#,
+            r#"101 10:00:00.000002 --- SIGTERM {si_signo=SIGTERM} ---"#,
+            r#"101 10:00:00.000003 +++ killed by SIGTERM +++"#,
+            r#"100 10:00:00.000004 +++ exited with 0 +++"#,
+        ];
+        let mut app = app(trace);
+        key(&mut app, KeyCode::Char('2')); // Processes tab
+
+        // Render a real frame and read back each process Row's rendered text.
+        let backend = TestBackend::new(80, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::super::ui::draw(f, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row_area = app.list_area;
+        // Cell column (not byte offset) where the given pid marker `[N]` begins in a screen row,
+        // so multi-byte graph glyphs (●, ├) don't skew the comparison.
+        let pid_marker_col = |screen_row: u16, pid: u32| -> u16 {
+            let marker = format!("[{pid}]");
+            let cols: Vec<u16> = (row_area.x..row_area.x + row_area.width).collect();
+            let text: String = cols
+                .iter()
+                .map(|&col| buffer[(col, screen_row)].symbol())
+                .collect();
+            // Map the byte position of the marker back to its cell column.
+            let byte_pos = text.find(&marker).expect("pid marker rendered");
+            let cells_before = text[..byte_pos].chars().count();
+            row_area.x + cells_before as u16
+        };
+
+        // Both processes are top-level Row lines (collapsed).
+        let pid100_row = app
+            .process_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| l.pid == 100 && l.kind == ProcessLineKind::Row)
+            .map(|i| screen_row(&app, i))
+            .expect("pid 100 row");
+        let pid101_row = app
+            .process_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| l.pid == 101 && l.kind == ProcessLineKind::Row)
+            .map(|i| screen_row(&app, i))
+            .expect("pid 101 row");
+
+        let col100 = pid_marker_col(pid100_row, 100);
+        let col101 = pid_marker_col(pid101_row, 101);
+        assert_eq!(
+            col100, col101,
+            "the pid column must stay at a fixed position even though pid 101 has no \
+             first-syscall timestamp"
+        );
+    }
+
+    #[test]
     fn files_tab_jumps_only_when_clicking_the_text_glyphs() {
         use super::super::file_list::FileLineKind;
         let mut app = app(FILE_TRACE);

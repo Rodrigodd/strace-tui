@@ -956,6 +956,24 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
     let end = (tab.list.scroll_offset + visible_height).min(tab.list.lines.len());
     let width = area.width as usize;
 
+    // Width of the first-syscall timestamp column, fixed across every process row so the metadata
+    // (graph, pid, time) keeps the same position regardless of which rows have a timestamp. A
+    // process with no own syscall renders this column as blanks instead of collapsing it, which
+    // would otherwise shift the graph and pid rightward in that row.
+    let time_width = tab
+        .list
+        .lines
+        .iter()
+        .filter(|line| line.kind == ProcessLineKind::Row)
+        .filter_map(|line| {
+            tab.summary(line.pid)
+                .and_then(|s| s.first_own_entry_idx)
+                .and_then(|idx| app.entries.get(idx))
+                .map(|e| e.timestamp.chars().count())
+        })
+        .max()
+        .unwrap_or(0);
+
     let mut rows = Vec::new();
     for (offset, line) in tab.list.lines[start..end].iter().enumerate() {
         let line_idx = start + offset;
@@ -1002,7 +1020,13 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
                 .map(|e| e.timestamp.as_str())
                 .unwrap_or("");
             let metadata_pid = format!("[{}]", line.pid);
-            let metadata_time = format!(" {}", timestamp);
+            // Pad the timestamp to the fixed column width so the pid stays put and a missing
+            // timestamp renders as blanks rather than collapsing the column.
+            let metadata_time = if time_width == 0 {
+                String::new()
+            } else {
+                format!(" {:<width$}", timestamp, width = time_width)
+            };
             let metadata_len = metadata_pid.chars().count() + metadata_time.chars().count();
 
             let left = format!("{} {}", arrow, label);
