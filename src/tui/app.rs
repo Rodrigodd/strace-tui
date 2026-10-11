@@ -3158,6 +3158,15 @@ mod tests {
             !cell_underlined(&mut app, start_col, row),
             "hovering past the text end must not underline the text"
         );
+
+        // The selected row underlines too when the pointer is over its glyphs: the cursor keeps
+        // the background, but the link affordance must still show.
+        app.syscall_tab.list.selected = jump_line;
+        app.handle_mouse(mouse_move(start_col, row));
+        assert!(
+            cell_underlined(&mut app, start_col, row),
+            "hovering a glyph of the selected row still underlines it"
+        );
     }
 
     #[test]

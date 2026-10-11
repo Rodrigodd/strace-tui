@@ -64,14 +64,16 @@ fn text_glyph_span(line: &Line<'_>) -> (u16, u16) {
 
 /// Viewport and pointer state for [`render_list`], grouped to keep the call small. `selected` /
 /// `scroll_offset` come from the tab's [`ListState`]; `visible_start`..`visible_end` is the drawn
-/// slice; `hovered_col` is the pointer's screen column (same frame as the list area's `x`) while it
-/// is over the list, used to show the jump-link underline only when the pointer is directly over a
-/// row's text glyphs.
+/// slice; `pointer_row` is the display-line index under the pointer (including the selected row,
+/// unlike `RenderRow::hovered` which excludes it so the cursor keeps the background) and
+/// `hovered_col` is the pointer's screen column (same frame as the list area's `x`), together used
+/// to show the jump-link underline only when the pointer is directly over a row's text glyphs.
 struct ListView {
     selected: usize,
     scroll_offset: usize,
     visible_start: usize,
     visible_end: usize,
+    pointer_row: Option<usize>,
     hovered_col: Option<u16>,
 }
 
@@ -87,6 +89,7 @@ fn render_list(f: &mut Frame, area: Rect, rows: Vec<RenderRow>, view: ListView) 
         scroll_offset,
         visible_start,
         visible_end,
+        pointer_row,
         hovered_col,
     } = view;
     let mut hitboxes = Vec::new();
@@ -101,9 +104,10 @@ fn render_list(f: &mut Frame, area: Rect, rows: Vec<RenderRow>, view: ListView) 
                     end_col: area.x + end,
                 });
             }
-            // Underline only when the pointer is on this row AND directly over its text glyphs,
-            // so the link affordance covers exactly the span a click jumps on.
-            let underline = row.hovered
+            // Underline when the pointer is on this row (even if it is the selected row, which is
+            // not marked `hovered` so the cursor keeps the background) AND directly over its text
+            // glyphs, so the link affordance covers exactly the span a click jumps on.
+            let underline = pointer_row == Some(row.line_idx)
                 && glyph_span.is_some_and(|(start, end)| {
                     hovered_col.is_some_and(|c| c >= area.x + start && c < area.x + end)
                 });
@@ -934,6 +938,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
             scroll_offset: app.syscall_tab.list.scroll_offset,
             visible_start: start,
             visible_end: end,
+            pointer_row: app.hovered_line,
             hovered_col: app.hovered_col,
         },
     );
@@ -1104,6 +1109,7 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
             scroll_offset,
             visible_start: start,
             visible_end: end,
+            pointer_row: app.hovered_line,
             hovered_col: app.hovered_col,
         },
     );
@@ -1250,6 +1256,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
             scroll_offset,
             visible_start: start,
             visible_end: end,
+            pointer_row: app.hovered_line,
             hovered_col: app.hovered_col,
         },
     );
