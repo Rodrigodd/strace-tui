@@ -230,6 +230,15 @@ impl Default for SyscallTabState {
     }
 }
 
+/// The clickable text span of one jumpable row, recorded by the renderer so a click can be gated to
+/// the row's text glyphs. `start_col`/`end_col` are columns relative to the list area's left edge
+/// (`list_area.x`); the range is half-open `[start_col, end_col)` and matches the hover underline.
+pub struct JumpHitbox {
+    pub line_idx: usize,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
 pub struct App {
     // Data
     pub entries: Vec<SyscallEntry>,
@@ -269,6 +278,11 @@ pub struct App {
     /// and (on jumpable Syscalls-tab rows) the link-style underline. Updated on every mouse-move
     /// and cleared when the pointer leaves the list.
     pub hovered_line: Option<usize>,
+    /// Clickable text span of each jumpable row drawn this frame, in columns relative to
+    /// `list_area.x`. A jump fires only when the click lands inside this half-open range, which is
+    /// exactly the span the hover underline covers (the row's text glyphs, not the tree-prefix
+    /// columns and not the blank padding past the text). Rebuilt every draw by the renderer.
+    pub jump_hitboxes: Vec<JumpHitbox>,
 
     // Flags
     pub should_quit: bool,
@@ -368,6 +382,7 @@ impl App {
             modal_tab_hitboxes: Vec::new(),
             list_area: Rect::default(),
             hovered_line: None,
+            jump_hitboxes: Vec::new(),
             should_quit: false,
             show_help: false,
             pending_editor_open: None,
@@ -843,37 +858,17 @@ impl App {
         }
     }
 
-    /// Column width of a Syscalls-tab line's tree prefix, i.e. the first screen column of its text
-    /// glyphs. The jumpable line types all render the plain (non-header) prefix followed by their
-    /// text, so this marks where the clickable/underlined text begins.
-    fn line_prefix_width(&self, line_idx: usize) -> Option<usize> {
-        let prefix = match self.syscall_tab.list.lines.get(line_idx)? {
-            DisplayLine::ArgumentLine { tree_prefix, .. }
-            | DisplayLine::ReturnValue { tree_prefix, .. }
-            | DisplayLine::EntryReference { tree_prefix, .. } => tree_prefix,
-            _ => return None,
-        };
-        Some(Self::tree_prefix_to_string(prefix).chars().count())
-    }
-
-    /// Whether screen column `x` falls on the text glyphs of the Syscalls-tab line at `line_idx`
-    /// (at or past the end of its tree prefix), as opposed to the prefix columns.
-    fn click_on_text_glyphs(&self, line_idx: usize, x: u16) -> bool {
-        let Some(prefix_width) = self.line_prefix_width(line_idx) else {
-            return false;
-        };
-        let text_start = self.list_area.x as usize + prefix_width;
-        (x as usize) >= text_start
-    }
-
-    /// Whether screen column `x` falls on the text glyphs of a row whose text starts `prefix_width`
-    /// columns into the list area. Shared by the Processes/Files click gate; `None` (no prefix
-    /// width available, e.g. an out-of-range row) is treated as not on the glyphs.
-    fn click_on_tab_text_glyphs(&self, prefix_width: Option<usize>, x: u16) -> bool {
-        let Some(prefix_width) = prefix_width else {
-            return false;
-        };
-        (x as usize) >= self.list_area.x as usize + prefix_width
+    /// Whether screen column `x` falls on the clickable text glyphs of the jumpable row at
+    /// `line_idx`, using the hitbox the renderer recorded for it this frame. The hitbox spans
+    /// exactly the glyphs the hover underline covers, so a jump fires on the same span the link
+    /// affordance highlights — not the tree-prefix columns and not the blank padding past the text.
+    /// A row with no recorded hitbox (not jumpable, or not drawn this frame) is treated as not on
+    /// the glyphs.
+    fn click_on_jump_glyphs(&self, line_idx: usize, x: u16) -> bool {
+        self.jump_hitboxes
+            .iter()
+            .find(|h| h.line_idx == line_idx)
+            .is_some_and(|h| x >= h.start_col && x < h.end_col)
     }
 
     pub fn handle_event(&mut self, event: KeyEvent) {
@@ -1154,7 +1149,7 @@ impl App {
                 self.syscall_tab.list.selected = idx;
                 // A jumpable row only jumps when the click is on its text glyphs. Other rows
                 // (headers) toggle regardless of column.
-                if self.line_jump_target(idx).is_some() && !self.click_on_text_glyphs(idx, pos.x) {
+                if self.line_jump_target(idx).is_some() && !self.click_on_jump_glyphs(idx, pos.x) {
                     return;
                 }
                 self.toggle_current_line();
@@ -1163,9 +1158,7 @@ impl App {
                 self.process_tab.list.selected = idx;
                 // A navigational row only follows the jump when the click is on its text glyphs;
                 // on the tree-prefix columns it just selects. Foldable rows toggle anywhere.
-                if self.process_tab.jumpable(idx)
-                    && !self.click_on_tab_text_glyphs(self.process_tab.text_start_col(idx), pos.x)
-                {
+                if self.process_tab.jumpable(idx) && !self.click_on_jump_glyphs(idx, pos.x) {
                     return;
                 }
                 match self
@@ -1186,9 +1179,7 @@ impl App {
             }
             Tab::Files => {
                 self.files_tab.list.selected = idx;
-                if self.files_tab.jumpable(idx)
-                    && !self.click_on_tab_text_glyphs(self.files_tab.text_start_col(idx), pos.x)
-                {
+                if self.files_tab.jumpable(idx) && !self.click_on_jump_glyphs(idx, pos.x) {
                     return;
                 }
                 match self.with_files_tab(|tab, ctx| tab.activate_current(ctx)) {
@@ -2960,6 +2951,32 @@ mod tests {
         app.list_area = Rect::new(0, 0, 80, 40);
     }
 
+    /// Draw a real frame into an 80x40 off-screen terminal so the renderer records `list_area` and
+    /// the per-row jump hitboxes (`jump_hitboxes`) that the click gate consults. The three mouse
+    /// jump tests need this because the clickable span is now the rendered text extent, not a
+    /// recomputed prefix width.
+    fn render(app: &mut App) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let backend = TestBackend::new(80, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::super::ui::draw(f, app)).unwrap();
+    }
+
+    /// The `[start_col, end_col)` clickable span the renderer recorded for display-line `line_idx`
+    /// this frame, or `None` if the line is not a drawn jump target. Call [`render`] first.
+    fn jump_span(app: &App, line_idx: usize) -> Option<(u16, u16)> {
+        app.jump_hitboxes
+            .iter()
+            .find(|h| h.line_idx == line_idx)
+            .map(|h| (h.start_col, h.end_col))
+    }
+
+    /// Screen row of display-line `line_idx` after a real [`render`], which places the list below
+    /// the header/divider rows (so `list_area.y != 0`). Assumes scroll offset 0.
+    fn screen_row(app: &App, line_idx: usize) -> u16 {
+        app.list_area.y + line_idx as u16
+    }
+
     #[test]
     fn single_click_selects_and_activates_a_header() {
         let mut app = app(TRACE);
@@ -3026,8 +3043,9 @@ mod tests {
         app.syscall_tab.list.selected = args_line;
         key(&mut app, KeyCode::Enter); // expand arguments
 
-        // Find a jumpable argument line and its text-start column.
-        let (jump_line, prefix_width) = app
+        // Find a jumpable argument line and the clickable text span the renderer records for it.
+        render(&mut app);
+        let (jump_line, start_col, end_col) = app
             .syscall_tab
             .list
             .lines
@@ -3035,19 +3053,28 @@ mod tests {
             .enumerate()
             .find_map(|(i, _)| {
                 app.line_jump_target(i)
-                    .map(|_| (i, app.line_prefix_width(i)))
+                    .and_then(|_| jump_span(&app, i).map(|(s, e)| (i, s, e)))
             })
-            .map(|(i, w)| (i, w.unwrap()))
             .expect("a jumpable argument/return line exists");
+        assert!(start_col > 0, "the row has a tree prefix before its text");
+        assert!(end_col > start_col, "the clickable text span is non-empty");
 
         // A click on the tree-prefix columns does not jump: it selects the row but stays on the
         // Syscalls tab.
-        app.handle_mouse(mouse_click(0, jump_line as u16));
+        app.handle_mouse(mouse_click(start_col - 1, screen_row(&app, jump_line)));
         assert_eq!(app.active_tab, Tab::Syscalls);
         assert_eq!(app.syscall_tab.list.selected, jump_line);
 
+        // A click in the blank padding past the text end does not jump either.
+        app.handle_mouse(mouse_click(end_col, screen_row(&app, jump_line)));
+        assert_eq!(
+            app.active_tab,
+            Tab::Syscalls,
+            "clicking past the text glyphs should not jump"
+        );
+
         // A click on the text glyphs jumps to the Files tab.
-        app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));
+        app.handle_mouse(mouse_click(start_col, screen_row(&app, jump_line)));
         assert_eq!(
             app.active_tab,
             Tab::Files,
@@ -3079,23 +3106,34 @@ mod tests {
         }
 
         // An Access row always resolves to a syscall entry, so it is a real jump target.
-        let (jump_line, prefix_width) = (0..app.files_tab.list.len())
+        render(&mut app);
+        let (jump_line, start_col, end_col) = (0..app.files_tab.list.len())
             .find(|&i| {
                 matches!(
                     app.files_tab.list.lines[i].kind,
                     FileLineKind::Access { .. }
                 ) && app.files_tab.jumpable(i)
             })
-            .map(|i| (i, app.files_tab.text_start_col(i).unwrap()))
+            .and_then(|i| jump_span(&app, i).map(|(s, e)| (i, s, e)))
             .expect("expanding everything surfaces a jumpable Access row");
+        assert!(start_col > 0, "the row has a tree prefix before its text");
+        assert!(end_col > start_col, "the clickable text span is non-empty");
 
         // A click on the tree-prefix columns selects the row but does not jump.
-        app.handle_mouse(mouse_click(0, jump_line as u16));
+        app.handle_mouse(mouse_click(start_col - 1, screen_row(&app, jump_line)));
         assert_eq!(app.active_tab, Tab::Files);
         assert_eq!(app.files_tab.list.selected, jump_line);
 
+        // A click in the blank padding past the text end does not jump either.
+        app.handle_mouse(mouse_click(end_col, screen_row(&app, jump_line)));
+        assert_eq!(
+            app.active_tab,
+            Tab::Files,
+            "clicking past the text glyphs should not jump"
+        );
+
         // A click on the text glyphs jumps to the Syscalls tab.
-        app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));
+        app.handle_mouse(mouse_click(start_col, screen_row(&app, jump_line)));
         assert_eq!(
             app.active_tab,
             Tab::Syscalls,
@@ -3113,18 +3151,29 @@ mod tests {
         app.process_tab.list.selected = 0;
         key(&mut app, KeyCode::Enter);
 
-        let (jump_line, prefix_width) = (0..app.process_tab.list.len())
+        render(&mut app);
+        let (jump_line, start_col, end_col) = (0..app.process_tab.list.len())
             .find(|&i| app.process_tab.jumpable(i))
-            .map(|i| (i, app.process_tab.text_start_col(i).unwrap()))
+            .and_then(|i| jump_span(&app, i).map(|(s, e)| (i, s, e)))
             .expect("an expanded process surfaces a jumpable detail row");
+        assert!(start_col > 0, "the row has a tree prefix before its text");
+        assert!(end_col > start_col, "the clickable text span is non-empty");
 
         // A click on the tree-prefix columns selects the row but does not jump.
-        app.handle_mouse(mouse_click(0, jump_line as u16));
+        app.handle_mouse(mouse_click(start_col - 1, screen_row(&app, jump_line)));
         assert_eq!(app.active_tab, Tab::Processes);
         assert_eq!(app.process_tab.list.selected, jump_line);
 
+        // A click in the blank padding past the text end does not jump either.
+        app.handle_mouse(mouse_click(end_col, screen_row(&app, jump_line)));
+        assert_eq!(
+            app.active_tab,
+            Tab::Processes,
+            "clicking past the text glyphs should not jump"
+        );
+
         // A click on the text glyphs jumps to the Syscalls tab.
-        app.handle_mouse(mouse_click(prefix_width as u16, jump_line as u16));
+        app.handle_mouse(mouse_click(start_col, screen_row(&app, jump_line)));
         assert_eq!(
             app.active_tab,
             Tab::Syscalls,

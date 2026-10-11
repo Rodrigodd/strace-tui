@@ -1,4 +1,4 @@
-use super::app::{App, FilterTab, SearchState, Tab};
+use super::app::{App, FilterTab, JumpHitbox, SearchState, Tab};
 use super::file_list::{FileCtx, FileLineKind, resource_style};
 use super::process_list::{ProcessLineKind, ProcessTabState};
 use super::syscall_colors::syscall_category_color;
@@ -40,6 +40,8 @@ fn underline_text_glyphs(line: Line<'_>) -> Line<'_> {
 /// its own line kinds; the renderer applies search highlight, hover background and the jump-link
 /// underline uniformly.
 struct RenderRow<'a> {
+    /// Index of this row in the tab's display-line list (not the visible offset).
+    line_idx: usize,
     line: Line<'a>,
     /// This row matched the active search.
     is_search_match: bool,
@@ -49,11 +51,24 @@ struct RenderRow<'a> {
     jumpable: bool,
 }
 
+/// Column span `[start, end)` of a rendered line's text glyphs, relative to the line's left edge:
+/// everything after the first span (the tree prefix), i.e. exactly the glyphs
+/// [`underline_text_glyphs`] underlines. Used so the jump click gate covers the same span as the
+/// hover underline and no more — not the prefix columns, not the blank padding past the text.
+fn text_glyph_span(line: &Line<'_>) -> (u16, u16) {
+    let mut cols = line.spans.iter().map(|s| s.content.chars().count() as u16);
+    let start = cols.next().unwrap_or(0);
+    let end = start + cols.sum::<u16>();
+    (start, end)
+}
+
 /// Render one tab's visible rows into `area`, applying the styling shared by all three tabs:
 /// per-row search highlight, hover background (dimmer than the cursor; the cursor wins on the
 /// selected row, which is never marked `hovered`), the jump-link underline on a hovered jumpable
 /// row's text glyphs, and the selected-row highlight via `ListState`. `selected` / `scroll_offset`
 /// come from the tab's [`ListState`]; `visible_start` is the index of the first rendered row.
+/// Returns the clickable text span of each jumpable row (columns relative to `area.x`), so the
+/// click gate can match the underline exactly.
 fn render_list(
     f: &mut Frame,
     area: Rect,
@@ -62,10 +77,19 @@ fn render_list(
     scroll_offset: usize,
     visible_start: usize,
     visible_end: usize,
-) {
+) -> Vec<JumpHitbox> {
+    let mut hitboxes = Vec::new();
     let items: Vec<ListItem> = rows
         .into_iter()
         .map(|row| {
+            if row.jumpable {
+                let (start, end) = text_glyph_span(&row.line);
+                hitboxes.push(JumpHitbox {
+                    line_idx: row.line_idx,
+                    start_col: area.x + start,
+                    end_col: area.x + end,
+                });
+            }
             let line = if row.hovered && row.jumpable {
                 underline_text_glyphs(row.line)
             } else {
@@ -94,6 +118,7 @@ fn render_list(
         state.select(Some(selected - scroll_offset));
     }
     f.render_stateful_widget(list, area, &mut state);
+    hitboxes
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -875,6 +900,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
         let jumpable = app.line_jump_target(line_idx).is_some();
 
         rows.push(RenderRow {
+            line_idx,
             line: line_content,
             is_search_match,
             hovered,
@@ -882,7 +908,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
         });
     }
 
-    render_list(
+    app.jump_hitboxes = render_list(
         f,
         area,
         rows,
@@ -1015,6 +1041,7 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
         };
 
         rows.push(RenderRow {
+            line_idx,
             line: content,
             is_search_match: line.is_search_match,
             hovered: app.hovered_line == Some(line_idx) && line_idx != tab.list.selected,
@@ -1022,15 +1049,9 @@ fn draw_process_list(f: &mut Frame, app: &mut App, area: Rect) {
         });
     }
 
-    render_list(
-        f,
-        area,
-        rows,
-        tab.list.selected,
-        tab.list.scroll_offset,
-        start,
-        end,
-    );
+    let selected = tab.list.selected;
+    let scroll_offset = tab.list.scroll_offset;
+    app.jump_hitboxes = render_list(f, area, rows, selected, scroll_offset, start, end);
 }
 
 /// `  → name` for each resource an argument (or the return value, for `None`) refers to
@@ -1155,6 +1176,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
         let content = Line::from(spans);
 
         rows.push(RenderRow {
+            line_idx,
             line: content,
             is_search_match: line.is_search_match,
             hovered: app.hovered_line == Some(line_idx) && line_idx != tab.list.selected,
@@ -1162,15 +1184,9 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect) {
         });
     }
 
-    render_list(
-        f,
-        area,
-        rows,
-        tab.list.selected,
-        tab.list.scroll_offset,
-        start,
-        end,
-    );
+    let selected = tab.list.selected;
+    let scroll_offset = tab.list.scroll_offset;
+    app.jump_hitboxes = render_list(f, area, rows, selected, scroll_offset, start, end);
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {

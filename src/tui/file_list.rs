@@ -450,17 +450,6 @@ impl FileTabState {
         )
     }
 
-    /// Column (within the list area) where line `idx`'s text glyphs begin, after the tree prefix.
-    /// Jumpable rows have no arrow prefix, so this is just the prefix width.
-    pub(super) fn text_start_col(&self, idx: usize) -> Option<usize> {
-        let line = self.list.lines.get(idx)?;
-        Some(
-            App::tree_prefix_to_string(&line.tree_prefix)
-                .chars()
-                .count(),
-        )
-    }
-
     pub(super) fn activate_current(&mut self, ctx: &FileCtx) -> FileAction {
         let Some(line) = self.selected().cloned() else {
             return FileAction::None;

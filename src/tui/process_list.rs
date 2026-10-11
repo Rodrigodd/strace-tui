@@ -844,18 +844,6 @@ impl ProcessTabState {
         }
     }
 
-    /// Column (within the list area) where line `idx`'s text glyphs begin, i.e. after the tree
-    /// prefix. The jumpable rows are plain detail lines with no arrow, so this is just the prefix
-    /// width. Returns `None` for an out-of-range index.
-    pub(super) fn text_start_col(&self, idx: usize) -> Option<usize> {
-        let line = self.list.lines.get(idx)?;
-        Some(
-            App::tree_prefix_to_string(&line.tree_prefix)
-                .chars()
-                .count(),
-        )
-    }
-
     /// Enter/Space: toggle a row, or follow a detail line to its target
     pub(super) fn activate_current(
         &mut self,
