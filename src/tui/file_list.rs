@@ -435,7 +435,45 @@ impl FileTabState {
                 self.list.selected = line;
                 self.list.scroll_offset = scroll;
             }
+        } else if let Some(child) = self.first_child_line(&line) {
+            // Right on an already-expanded entry moves the cursor past its metadata to the first
+            // meaningful child: the first fd lifetime / path-accesses group under a resource, or
+            // the first access under a group. Left/Right already collapse/expand, so Right on an
+            // open node is otherwise a no-op — reuse it for this navigation.
+            self.list.selected = child;
+            let height = self.list.visible_height;
+            self.list.clamp_to_selection(height);
         }
+    }
+
+    /// Line index of the first non-metadata child of an already-expanded `line`, if any: the first
+    /// group header (`Lifetime` / `PathAccesses`) under an expanded `Resource`, or the first
+    /// `Access` under an expanded group. Metadata rows (`ResourceInfo` / `LifetimeInfo`), which the
+    /// rebuild emits before the children, are skipped.
+    fn first_child_line(&self, line: &FileLine) -> Option<usize> {
+        let selected = self.list.selected;
+        let child_matches = |candidate: &FileLine| match line.kind {
+            FileLineKind::Resource => {
+                candidate.resource == line.resource
+                    && matches!(
+                        candidate.kind,
+                        FileLineKind::Lifetime(_) | FileLineKind::PathAccesses
+                    )
+            }
+            FileLineKind::Lifetime(_) | FileLineKind::PathAccesses => {
+                candidate.resource == line.resource
+                    && matches!(candidate.kind, FileLineKind::Access { lifetime, .. }
+                        if lifetime == line.kind.group().flatten())
+            }
+            _ => false,
+        };
+        self.list
+            .lines
+            .iter()
+            .enumerate()
+            .skip(selected + 1)
+            .find(|(_, candidate)| child_matches(candidate))
+            .map(|(idx, _)| idx)
     }
 
     /// Enter/Space: toggle a resource or group, or jump to an access's syscall
@@ -1343,5 +1381,59 @@ mod tests {
         let moved = state.list.selected;
         key(&mut state, KeyCode::Right);
         assert_eq!(state.list.selected, moved);
+    }
+
+    #[test]
+    fn right_on_expanded_entry_skips_metadata_to_first_child() {
+        let (entries, files) = parse(TRACE);
+        let hidden_syscalls: HashSet<String> = HashSet::new();
+        let hidden_pids: HashSet<u32> = HashSet::new();
+        let ctx = FileCtx {
+            files: &files,
+            entries: &entries,
+            hidden_syscalls: &hidden_syscalls,
+            hidden_pids: &hidden_pids,
+            hidden_resources: &HashSet::new(),
+        };
+        let mut state = FileTabState::new(&ctx);
+        state.list.visible_height = 40;
+        let key = |state: &mut FileTabState, code: KeyCode| {
+            state.handle_key(KeyEvent::from(code), &ctx);
+        };
+
+        // Expand resource 0 (collapsed -> Right expands it) and select its Resource row.
+        state.select_line(0, FileLineKind::Resource);
+        key(&mut state, KeyCode::Right); // collapsed -> expand, cursor stays on the resource
+        assert_eq!(selected_kind(&state), FileLineKind::Resource);
+        assert!(
+            state
+                .list
+                .lines
+                .iter()
+                .any(|l| l.resource == 0 && matches!(l.kind, FileLineKind::ResourceInfo(_))),
+            "the resource has metadata rows to skip over"
+        );
+
+        // Right on the now-expanded resource skips the ResourceInfo metadata and lands on the
+        // first group header (fd lifetime / path accesses).
+        key(&mut state, KeyCode::Right);
+        assert!(
+            matches!(
+                selected_kind(&state),
+                FileLineKind::Lifetime(_) | FileLineKind::PathAccesses
+            ),
+            "Right on an expanded resource skips metadata to the first file entry, got {:?}",
+            selected_kind(&state)
+        );
+
+        // Expand that group (collapsed -> Right expands it), then Right again skips the
+        // LifetimeInfo metadata and lands on the first access (first syscall).
+        key(&mut state, KeyCode::Right); // expand the group
+        key(&mut state, KeyCode::Right); // skip metadata to the first access
+        assert!(
+            matches!(selected_kind(&state), FileLineKind::Access { .. }),
+            "Right on an expanded file entry skips metadata to the first syscall, got {:?}",
+            selected_kind(&state)
+        );
     }
 }
