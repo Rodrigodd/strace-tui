@@ -1789,7 +1789,29 @@ impl App {
     // Filter management methods
     /// Whether an entry is hidden: by its syscall name, its process, or because
     /// every resource it touches is hidden.
+    ///
+    /// An unfinished syscall and its `<... resumed>` half are kept as two separate
+    /// linked entries (the TUI parses with `merge_resumed = false`). They are always
+    /// hidden as a pair: if either half is hidden by any criterion — even when the two
+    /// halves parsed to different syscall names — the other is hidden too.
     pub fn is_entry_hidden(&self, entry_idx: usize) -> bool {
+        if self.is_single_entry_hidden(entry_idx) {
+            return true;
+        }
+        // Hide a half whenever its unfinished/resumed partner is hidden.
+        match self.entries.get(entry_idx) {
+            Some(entry) => entry
+                .unfinished_entry_idx
+                .or(entry.resumed_entry_idx)
+                .is_some_and(|partner_idx| self.is_single_entry_hidden(partner_idx)),
+            None => false,
+        }
+    }
+
+    /// Whether this one entry is hidden on its own merits (resource, syscall name, or
+    /// pid), ignoring its unfinished/resumed partner. Use `is_entry_hidden` for the
+    /// pair-aware check.
+    fn is_single_entry_hidden(&self, entry_idx: usize) -> bool {
         if self.hidden_file_entries.contains(&entry_idx) {
             return true;
         }
@@ -2771,6 +2793,50 @@ mod tests {
             .iter()
             .map(|line| app.entries[line.entry_idx()].pid)
             .collect()
+    }
+
+    #[test]
+    fn unfinished_and_resumed_halves_hide_as_a_pair() {
+        // An interrupted syscall whose two halves parse to DIFFERENT names: the
+        // unfinished half is `read`, the resumed half is `restart_syscall`.
+        let mut app = app(&[
+            "1234 10:00:00 read(3,  <unfinished ...>",
+            "1234 10:00:01 <... restart_syscall resumed> ) = 0",
+        ]);
+        // Sanity: the two halves are linked and named differently.
+        assert_eq!(app.entries[0].syscall_name, "read");
+        assert_eq!(app.entries[1].syscall_name, "restart_syscall");
+        assert_eq!(app.entries[0].resumed_entry_idx, Some(1));
+        assert_eq!(app.entries[1].unfinished_entry_idx, Some(0));
+
+        // Hiding the unfinished half's name hides BOTH halves, even though the
+        // resumed half carries a different name.
+        app.hidden_syscalls.insert("read".to_string());
+        assert!(
+            app.is_entry_hidden(0),
+            "unfinished half hidden by its own name"
+        );
+        assert!(
+            app.is_entry_hidden(1),
+            "resumed half hidden because its unfinished partner is"
+        );
+
+        // Symmetric: hiding only the resumed half's name hides both too.
+        app.hidden_syscalls.clear();
+        app.hidden_syscalls.insert("restart_syscall".to_string());
+        assert!(
+            app.is_entry_hidden(0),
+            "unfinished half hidden because its resumed partner is"
+        );
+        assert!(
+            app.is_entry_hidden(1),
+            "resumed half hidden by its own name"
+        );
+
+        // Neither hidden => both visible.
+        app.hidden_syscalls.clear();
+        assert!(!app.is_entry_hidden(0));
+        assert!(!app.is_entry_hidden(1));
     }
 
     const TRACE: &[&str] = &[
