@@ -3102,6 +3102,59 @@ mod tests {
     }
 
     #[test]
+    fn muted_argument_text_contrasts_with_the_selected_background() {
+        use super::super::syscall_colors::MUTED_FG;
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+
+        // openat has an expandable arguments block whose lines render in the muted color.
+        let trace = &[r#"1 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3"#];
+        let mut app = app(trace);
+        with_full_list_area(&mut app);
+        app.syscall_tab.list.selected = 0;
+        key(&mut app, KeyCode::Enter); // expand syscall
+        let args_line = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .position(|l| matches!(l, DisplayLine::ArgumentsHeader { .. }))
+            .expect("arguments header present");
+        app.syscall_tab.list.selected = args_line;
+        key(&mut app, KeyCode::Enter); // expand arguments
+
+        // Select a jumpable argument line (a resource ref) so its text span is known, and it draws
+        // under the selected-row highlight.
+        render(&mut app);
+        let (arg_line, start_col, _) = app
+            .syscall_tab
+            .list
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| {
+                matches!(l, DisplayLine::ArgumentLine { .. })
+                    .then(|| jump_span(&app, i).map(|(s, e)| (i, s, e)))
+                    .flatten()
+            })
+            .expect("a jumpable argument line exists");
+        app.syscall_tab.list.selected = arg_line;
+        let row = screen_row(&app, arg_line);
+
+        let backend = TestBackend::new(80, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::super::ui::draw(f, &mut app))
+            .unwrap();
+        let fg = terminal.backend().buffer()[(start_col, row)].fg;
+        assert_eq!(
+            fg, MUTED_FG,
+            "muted argument text must use MUTED_FG (legible on the selected-row background), \
+             not the old DarkGray which matched it"
+        );
+        assert_ne!(fg, Color::DarkGray);
+    }
+
+    #[test]
     fn jumpable_row_underlines_only_the_hovered_text_glyphs() {
         // openat naming a file -> its argument line is a jumpable resource ref.
         let trace = &[r#"1 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3</etc/passwd>"#];

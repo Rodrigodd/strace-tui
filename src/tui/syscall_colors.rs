@@ -1,5 +1,11 @@
 use ratatui::style::Color;
 
+/// Foreground for muted / secondary text (syscall arguments, timestamps, separators, inherited-fd
+/// notes, …). `Color::DarkGray` was used before, but the selected-row highlight is itself a dark
+/// gray background, so dark-gray text on it had almost no contrast. This medium gray stays legible
+/// on both the normal (dark) background and the selected-row background.
+pub const MUTED_FG: Color = Color::Rgb(158, 158, 158);
+
 /// Returns the color for a syscall based on its category
 pub fn syscall_category_color(name: &str) -> Color {
     match name {

@@ -1,7 +1,7 @@
 use super::app::{App, FilterTab, JumpHitbox, SearchState, Tab};
 use super::file_list::{FileCtx, FileLineKind, resource_style};
 use super::process_list::{ProcessLineKind, ProcessTabState};
-use super::syscall_colors::syscall_category_color;
+use super::syscall_colors::{MUTED_FG, syscall_category_color};
 use crate::parser::split_arguments;
 use ratatui::{
     Frame,
@@ -300,11 +300,11 @@ fn format_syscall_name_spans(
         // Reconstruct format: <... syscall_name resumed>
         // Color "resumed" in green
         vec![
-            Span::styled("<... ", Style::default().fg(Color::DarkGray)),
+            Span::styled("<... ", Style::default().fg(MUTED_FG)),
             Span::styled(syscall_name.to_string(), Style::default().fg(syscall_color)),
-            Span::styled(" ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" ", Style::default().fg(MUTED_FG)),
             Span::styled("resumed", Style::default().fg(Color::Green)),
-            Span::styled(">", Style::default().fg(Color::DarkGray)),
+            Span::styled(">", Style::default().fg(MUTED_FG)),
         ]
     } else {
         vec![Span::styled(
@@ -620,7 +620,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
                     let content = truncate(arg, max_len.saturating_sub(refs_len).max(max_len / 2));
                     let mut spans = vec![
                         Span::styled(prefix_str, Style::default()),
-                        Span::styled(content, Style::default().fg(Color::DarkGray)),
+                        Span::styled(content, Style::default().fg(MUTED_FG)),
                     ];
                     spans.extend(refs);
                     Line::from(spans)
@@ -768,7 +768,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
 
                 Line::from(vec![
                     Span::styled(prefix_str, Style::default()),
-                    Span::styled(content, Style::default().fg(Color::DarkGray)),
+                    Span::styled(content, Style::default().fg(MUTED_FG)),
                 ])
             }
 
@@ -834,7 +834,7 @@ fn draw_syscall_list(f: &mut Frame, app: &mut App, area: Rect) {
                 );
                 Line::from(vec![
                     Span::styled(prefix_str, Style::default()),
-                    Span::styled(content, Style::default().fg(Color::DarkGray)),
+                    Span::styled(content, Style::default().fg(MUTED_FG)),
                 ])
             }
 
@@ -1125,7 +1125,7 @@ fn resource_ref_spans(app: &App, entry_idx: usize, arg_idx: Option<usize>) -> Ve
         }
         seen.push(r.resource);
         if let Some(resource) = app.files.resources.get(r.resource) {
-            spans.push(Span::styled("  → ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled("  → ", Style::default().fg(MUTED_FG)));
             spans.push(Span::styled(
                 resource.name.clone(),
                 resource_style(resource),

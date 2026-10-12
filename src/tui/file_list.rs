@@ -3,7 +3,7 @@
 
 use super::app::{App, TreeElement, TreePrefix};
 use super::list_state::ListState;
-use super::syscall_colors::syscall_category_color;
+use super::syscall_colors::{MUTED_FG, syscall_category_color};
 use crate::parser::{
     AccessStats, FdLifetime, FileAccess, FileAnalysis, FileResource, LifetimeEnd, ResourceKind,
     SyscallEntry, merge_arguments,
@@ -939,7 +939,7 @@ impl InfoLine {
     fn pids(mut self, pids: &[u32]) -> Self {
         for (i, &pid) in pids.iter().enumerate() {
             if i > 0 {
-                self = self.text(", ", Color::DarkGray);
+                self = self.text(", ", MUTED_FG);
             }
             self.parts.push(InfoPart::Pid(pid));
         }
@@ -953,7 +953,7 @@ impl InfoLine {
             return self;
         };
         if !entry.timestamp.is_empty() {
-            self = self.text(format!("{} ", entry.timestamp), Color::DarkGray);
+            self = self.text(format!("{} ", entry.timestamp), MUTED_FG);
         }
         let name = match &entry.exit_info {
             Some(exit) if exit.killed => "killed".to_string(),
@@ -996,10 +996,7 @@ fn stats_info(stats: &AccessStats, pids: &[u32]) -> Vec<InfoLine> {
         if bytes > 0 {
             let mut line = InfoLine::new(label).text(format_bytes(bytes), color);
             if bytes >= 1024 {
-                line = line.text(
-                    format!(" ({})", plural(bytes as usize, "byte")),
-                    Color::DarkGray,
-                );
+                line = line.text(format!(" ({})", plural(bytes as usize, "byte")), MUTED_FG);
             }
             lines.push(line);
         }
@@ -1025,7 +1022,7 @@ fn resource_info(resource: &FileResource, entries: &[SyscallEntry]) -> Vec<InfoL
             .count();
         let mut fds = InfoLine::new("fds").text(resource.lifetimes.len().to_string(), Color::White);
         if inherited > 0 {
-            fds = fds.text(format!(" ({} inherited)", inherited), Color::DarkGray);
+            fds = fds.text(format!(" ({} inherited)", inherited), MUTED_FG);
         }
         lines.push(fds);
     }
@@ -1051,7 +1048,7 @@ fn lifetime_info(lifetime: &FdLifetime, entries: &[SyscallEntry]) -> Vec<InfoLin
         let mut aliases = InfoLine::new("Aliases");
         for (i, alias) in others.iter().enumerate() {
             if i > 0 {
-                aliases = aliases.text(", ", Color::DarkGray);
+                aliases = aliases.text(", ", MUTED_FG);
             }
             aliases = aliases.text(format!("fd {} ", alias.fd), Color::White);
             aliases
@@ -1111,7 +1108,7 @@ fn access_spans(
     if !entry.timestamp.is_empty() {
         spans.push(Span::styled(
             format!("{} ", entry.timestamp),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(MUTED_FG),
         ));
     }
     spans.push(Span::styled(

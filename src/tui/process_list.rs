@@ -1,6 +1,7 @@
 use super::app::{App, TreeElement, TreePrefix};
 use super::list_state::ListState;
 use super::process_graph::ProcessGraph;
+use super::syscall_colors::MUTED_FG;
 use crate::parser::SyscallEntry;
 use crate::parser::split_arguments;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -564,7 +565,7 @@ impl ProcessTabState {
         };
         let label = Style::default().fg(Color::Gray);
         let value = Style::default().fg(Color::White);
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = Style::default().fg(MUTED_FG);
         let ts = |idx: usize| {
             entries
                 .get(idx)
